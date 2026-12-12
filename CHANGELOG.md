@@ -1,5 +1,46 @@
 # Changelog
 
+## 2.0.0 — 2026-12-12
+
+### Upgrading
+
+- Clipboard History now requires **64-bit Python 3.11 or newer with Tcl/Tk**
+  on Windows 10 or 11. Earlier versions supported Python 3.8. If you have
+  an older environment, quit the tray app and create a fresh virtual
+  environment with a supported interpreter before installing the requirements.
+  If the interpreter path changed, re-enable Start with Windows as needed.
+- If you use `privacy.json`, check that `excluded_processes` contains exact
+  executable names. Replace wildcards and reserved Windows device names
+  before upgrading. Invalid exclusions prevent startup.
+- The minimum Pillow version changed from 10.0.0 to 13.0.0 and the minimum
+  CustomTkinter version from 5.2.0 to 6.0.0. This release runs from Python
+  source. Keep your existing history and privacy settings in place.
+
+### History and recovery
+
+- Failed writes roll back cleanly. Migration verifies the copied history and
+  preserves recovery files if it cannot finish. Startup stops when it finds
+  orphaned SQLite files that need attention.
+- Offline compaction checks the snapshot and saved rows before replacing a
+  closed database. It stops if the source changes or a safe replacement
+  cannot be confirmed.
+- Duplicate detection now uses consistent ordering. Search results stay
+  current when clearing history or loading previews fails.
+
+### Capture and paste
+
+- Clipboard History skips RLE-compressed bitmaps and limits how much memory
+  stored images can use during preview and paste. An unreadable image no
+  longer blocks the rest of the history.
+- Automatic paste cancels when the clipboard state cannot be verified.
+  Hotkey retries no longer leave a delayed registration running after a
+  timeout. Tray and startup messages reflect the current state.
+
+### Maintenance
+
+- Added Windows checks for Python 3.11 and 3.14 and automatic dependency
+  checks. Updated the installation, privacy and recovery guides.
+
 ## 1.1.0 — 2026-09-26
 
 - Suppress paste self-capture by clipboard sequence number instead of a

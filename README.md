@@ -33,23 +33,26 @@ up to 50,000 characters and label longer copies with the stored-prefix length.
 
 ## Installation
 
-Requires **Windows 10 or 11 and Python 3.8 or newer**. Python 3.8 can only
-install an older Pillow release with known security advisories. Python 3.11 or
-newer is recommended to use current Pillow releases.
+Use **Windows 10 or 11** with **64-bit Python 3.11 or newer** and Tcl/Tk.
+Current source requires [Pillow 13 or newer](https://pypi.org/project/pillow/13.0.0/).
+The Windows test matrix covers Python 3.11 and 3.14.
 
-From a local checkout, create a virtual environment and install the dependencies:
+In PowerShell, clone the repository and create a virtual environment:
 
 ```powershell
 git clone https://github.com/Antrakt92/ClipboardHistory.git
 cd ClipboardHistory
 python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
-.venv\Scripts\pythonw main.pyw
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\pythonw.exe main.pyw
 ```
 
-The app appears in the system tray. For console diagnostics, use
-`.venv\Scripts\python main.pyw`. The repository contains the Python source;
-there is no standalone Windows installer in the current release.
+To update an existing checkout, choose **Quit** in the tray before updating
+the source and packages. Check `.\.venv\Scripts\python.exe --version`. If it is
+older than 3.11, create a fresh environment with a supported interpreter.
+Run the last three commands above after updating. If the interpreter path
+changed, re-enable **Start with Windows** from the new environment if needed.
 
 ## Controls
 
@@ -61,19 +64,22 @@ there is no standalone Windows installer in the current release.
 | Keep an entry | Pin it |
 | Remove one entry | Its Del action; Delete in the search field edits the query |
 | Stop recording temporarily | Tray → Pause recording |
-| Clear regular history | Tray → Clear unpinned |
-| Clear all history, including pins | Tray → Delete all |
+| Clear regular history | History window → Clear unpinned |
+| Clear all history, including pins | History window → Delete all |
 
-Automatic paste is cancelled if focus or the clipboard changes, or if shortcut
-keys remain held. A notice distinguishes a failed copy from a cancelled paste.
-You can still paste copied content manually.
+Confirm either clear action by pressing the same button again within two
+seconds. The search filter never limits which rows are deleted.
+
+Automatic paste stops if the target loses focus, shortcut keys remain held,
+or the app cannot verify the clipboard. If a notice reports changed or
+unverified contents, check what is on the clipboard before pasting manually.
 
 ## Privacy and storage
 
 History is stored locally at `%APPDATA%\ClipboardHistory\clipboard_history.db`.
-Use Pause recording before copying content you do not want saved. The app also
-honors supported Windows clipboard-history opt-out markers when supplied by the
-source application.
+**Pause recording** lasts until you resume or quit. Recording starts enabled
+on the next launch. The app honors Windows clipboard-history opt-out markers
+when supplied by the source application.
 
 Unpinned retention can be set from 1 to 365 days, and exact executable names can
 be excluded through `privacy.json`. Pins remain until removed. Process exclusions

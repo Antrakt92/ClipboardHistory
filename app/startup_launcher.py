@@ -2,9 +2,9 @@
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
+from pathlib import Path
 
 from app.config import APP_DIR, ICO_PATH
 
@@ -55,7 +55,7 @@ def ensure_launcher():
             [str(compiler), "/nologo", "/target:winexe", "/optimize+",
              "/reference:System.Windows.Forms.dll", "/win32icon:" + str(icon),
              "/out:" + str(output), str(source)],
-            capture_output=True, text=True, errors="replace", timeout=30,
+            check=False, capture_output=True, text=True, errors="replace", timeout=30,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
         if result.returncode or not output.is_file():

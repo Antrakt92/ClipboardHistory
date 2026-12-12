@@ -137,10 +137,9 @@ class ApplicationStartupTests(unittest.TestCase):
         with mock.patch.dict(self.namespace, replacements), \
             mock.patch("tkinter.Tk", return_value=root), \
             mock.patch("customtkinter.CTk", return_value=root), \
-            mock.patch("app.popup_window.PopupWindow") as popup_factory:
-            # Also replace an eager import if present, so the old startup stays inert.
-            with mock.patch.dict(self.namespace, {"PopupWindow": popup_factory}):
-                app = self.app_class()
+            mock.patch("app.popup_window.PopupWindow") as popup_factory, \
+            mock.patch.dict(self.namespace, {"PopupWindow": popup_factory}):
+            app = self.app_class()
 
         self.assertIsNone(app.popup)
         popup_factory.assert_not_called()
@@ -153,6 +152,22 @@ class ApplicationStartupTests(unittest.TestCase):
             replacements["ClipboardMonitor"].call_args.kwargs["excluded_processes"],
         )
 
+    def test_startup_timeout_stops_worker_until_a_tray_retry(self):
+        services = {name: mock.Mock() for name in (
+            "ensure_data_dir", "configure_logging", "migrate_legacy_db", "create_icon",
+            "Database", "ClipboardMonitor", "HotkeyManager", "TrayIcon",
+        )}
+        services["load_privacy_settings"] = mock.Mock(return_value={
+            "retention_days": 7, "excluded_processes": (),
+        })
+        worker = services["HotkeyManager"].return_value
+        worker.wait_ready.return_value = False
+        worker.error_message = worker.error_code = None
+        with mock.patch.dict(self.namespace, services), mock.patch("tkinter.Tk"):
+            app = self.app_class()
+        worker.stop.assert_called_once()
+        self.assertIn("hotkey", [issue.key for issue in app.status_store.snapshot()])
+
     def test_tray_open_retries_failed_hotkey_registration(self):
         app = self.app_class.__new__(self.app_class)
         app.root = mock.Mock()
@@ -160,6 +175,7 @@ class ApplicationStartupTests(unittest.TestCase):
         app.show_popup = mock.Mock()
         app._clear_runtime_issue = mock.Mock()
         old = mock.Mock()
+        old.registered = False
         old.error_message = "Ctrl+Shift+V hotkey could not be registered"
         app.hotkey = old
         fresh = mock.Mock()
@@ -171,6 +187,42 @@ class ApplicationStartupTests(unittest.TestCase):
         fresh.start.assert_called_once()
         self.assertIs(app.hotkey, fresh)
         app._clear_runtime_issue.assert_called_once_with("hotkey")
+
+    def test_tray_hotkey_retry_releases_unavailable_and_late_workers(self):
+        for reason in ("timeout", "shutdown"):
+            with self.subTest(reason=reason):
+                app = self.app_class.__new__(self.app_class)
+                app.root = mock.Mock()
+                app._ui_running = True
+                app.show_popup = mock.Mock()
+                app._clear_runtime_issue = mock.Mock()
+                app._set_runtime_issue = mock.Mock()
+                old = mock.Mock(registered=False, error_message=None)
+                app.hotkey = old
+                fresh = mock.Mock()
+
+                def finish_registration(reason=reason, app=app):
+                    if reason == "shutdown":
+                        app._ui_running = False
+                        return True
+                    return False
+
+                fresh.wait_ready.side_effect = finish_registration
+                factory = mock.Mock(return_value=fresh)
+                with mock.patch.dict(self.namespace, {"HotkeyManager": factory}), \
+                        mock.patch.object(self.namespace["ctypes"].windll.user32,
+                                          "GetForegroundWindow", return_value=123):
+                    app._show_popup_from_tray()
+                old.stop.assert_called_once()
+                fresh.stop.assert_called_once()
+                app._clear_runtime_issue.assert_not_called()
+                if reason == "timeout":
+                    app._set_runtime_issue.assert_called_once_with(
+                        "hotkey", "Hotkey unavailable", fresh.error_message, fresh.error_code,
+                    )
+                    app.root.after.assert_called_once()
+                else:
+                    app.root.after.assert_not_called()
 
     def test_rapid_repeated_show_creates_single_popup(self):
         created = []
@@ -223,6 +275,7 @@ class ApplicationStartupTests(unittest.TestCase):
         app.show_popup = mock.Mock()
         app._clear_runtime_issue = mock.Mock()
         healthy = mock.Mock()
+        healthy.registered = True
         healthy.error_message = None
         app.hotkey = healthy
         factory = mock.Mock()
@@ -244,9 +297,9 @@ class ApplicationStartupTests(unittest.TestCase):
                 "load_privacy_settings": mock.Mock(side_effect=ValueError("invalid privacy settings")),
                 "ClipboardMonitor": monitor,
             }), \
-            mock.patch("tkinter.Tk", return_value=root):
-            with self.assertRaisesRegex(ValueError, "invalid privacy settings"):
-                self.app_class()
+            mock.patch("tkinter.Tk", return_value=root), \
+            self.assertRaisesRegex(ValueError, "invalid privacy settings"):
+            self.app_class()
         monitor.assert_not_called()
 
 

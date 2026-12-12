@@ -4,7 +4,7 @@ import os
 
 from PIL import Image, ImageDraw
 
-from app.config import ICON_PATH, ICO_PATH
+from app.config import ICO_PATH, ICON_PATH
 
 log = logging.getLogger(__name__)
 

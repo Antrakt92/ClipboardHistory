@@ -3,6 +3,7 @@ import glob
 import io
 import os
 import sqlite3
+import stat
 import tempfile
 import time
 import unittest
@@ -10,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from app.database import Database
+from tools import secure_compact
 from tools.secure_compact import EXIT_ACTIVE, EXIT_ERROR, EXIT_OK, main, vacuum_into
 
 
@@ -59,6 +61,236 @@ def _companion_files(path):
 
 
 class SecureCompactTests(unittest.TestCase):
+    def test_mutating_flags_cannot_be_abbreviated(self):
+        for option in ("--y", "--ye", "--drop", "--drop-back"):
+            with self.subTest(option=option), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                secure_compact.build_parser().parse_args([option])
+
+    def test_preview_and_write_reject_non_history_databases_before_backup(self):
+        for schema in (
+            None, "CREATE TABLE unrelated (id INTEGER)", "CREATE TABLE clipboard_history (x TEXT)",
+            "CREATE TABLE clipboard_history (id INTEGER PRIMARY KEY)",
+            "CREATE VIEW clipboard_history AS SELECT 1 AS id",
+        ):
+            for options in ([], ["--yes"]):
+                with self.subTest(schema=schema, options=options), tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "fixture.db"
+                    path.touch()
+                    if schema:
+                        with contextlib.closing(sqlite3.connect(path)) as db:
+                            db.execute(schema)
+                    before = path.read_bytes()
+                    self.assertEqual(EXIT_ERROR, main(["--db", str(path), *options]))
+                    self.assertEqual(before, path.read_bytes())
+                    self.assertEqual([path], list(path.parent.iterdir()))
+
+    def test_hard_link_cannot_bypass_other_names_sidecars(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "history.db")
+            alias = os.path.join(directory, "alias.db")
+            _make_db_with_free_pages(path)
+            os.link(path, alias)
+            Path(path + "-wal").write_bytes(b"synthetic pending changes")
+            for flags in ([], ["--yes"]):
+                with self.subTest(flags=flags):
+                    self.assertEqual(EXIT_ERROR, main(["--db", alias, *flags]))
+            self.assertTrue(os.path.samefile(path, alias))
+            self.assertEqual([], _companion_files(alias))
+
+    def test_symlink_refused_without_requiring_link_privileges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "history.db")
+            _make_db_with_free_pages(path)
+            lstat = os.lstat
+
+            def link_metadata(name, **kwargs):
+                info = lstat(name, **kwargs)
+                if os.fspath(name) == path:
+                    return os.stat_result((stat.S_IFLNK | 0o777, *info[1:]))
+                return info
+
+            with mock.patch("os.lstat", side_effect=link_metadata):
+                self.assertEqual(EXIT_ERROR, main(["--db", path, "--yes"]))
+            self.assertEqual([], _companion_files(path))
+
+    def test_new_hard_link_during_vacuum_blocks_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "history.db")
+            alias = os.path.join(directory, "alias.db")
+            _make_db_with_free_pages(path)
+
+            def finish_then_link(src, dst):
+                vacuum_into(src, dst)
+                os.link(path, alias)
+
+            with mock.patch.object(secure_compact, "vacuum_into", side_effect=finish_then_link):
+                self.assertEqual(EXIT_ACTIVE, main(["--db", path, "--yes", "--drop-backup"]))
+            self.assertTrue(os.path.samefile(path, alias))
+            self.assertFalse(glob.glob(path + ".compact-*.tmp"))
+            self.assertEqual(1, len(glob.glob(path + ".precompact-*.bak")))
+
+    def test_damaged_result_cannot_replace_source_or_discard_backup(self):
+        def damage(path, fault):
+            if fault == "empty":
+                Path(path).write_bytes(b"")
+            else:
+                with contextlib.closing(sqlite3.connect(path)) as conn:
+                    conn.execute(fault)
+                    conn.commit()
+            # Logical loss, even a zero-length file, can pass SQLite's own check.
+            self.assertEqual("ok", _ro_integrity(path))
+
+        for stage in ("vacuum_into", "_replace_guarded"):
+            for fault in ("empty", "DROP TABLE clipboard_history", "DELETE FROM clipboard_history",
+                          "UPDATE clipboard_history SET pinned = 1"):
+                with self.subTest(stage=stage, fault=fault), tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, "history.db")
+                    _make_db_with_free_pages(path)
+                    original = Path(path).read_bytes()
+
+                    operation = getattr(secure_compact, stage)
+
+                    def run_then_damage(src, dst, run=operation, change=fault):
+                        run(src, dst)
+                        damage(dst, change)
+
+                    with mock.patch.object(secure_compact, stage, side_effect=run_then_damage):
+                        self.assertEqual(EXIT_ERROR, main(["--db", path, "--yes", "--drop-backup"]))
+                    if stage == "vacuum_into":
+                        self.assertEqual(original, Path(path).read_bytes())
+                    backup, = glob.glob(path + ".precompact-*.bak")
+                    self.assertEqual(original, Path(backup).read_bytes())
+                    self.assertFalse(glob.glob(path + ".compact-*.tmp"))
+
+    def test_integrity_diagnostics_do_not_print_database_defined_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "history.db")
+            _make_db_with_free_pages(path)
+            db = mock.Mock()
+            db.execute.return_value.fetchall.return_value = [("row 1 missing from index SYNTH_PRIVATE_NAME",)]
+            errors = io.StringIO()
+            with mock.patch.object(secure_compact, "_open_ro", return_value=db), contextlib.redirect_stderr(errors):
+                self.assertEqual(EXIT_ERROR, main(["--db", path, "--yes"]))
+            self.assertIn("integrity_check", errors.getvalue())
+            self.assertNotIn("SYNTH_PRIVATE_NAME", errors.getvalue())
+            self.assertEqual([], _companion_files(path))
+
+    def test_committed_edit_after_vacuum_survives_even_when_wal_is_gone(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "history.db")
+            _make_db_with_free_pages(path)
+            before = os.stat(path)
+            edited = []
+
+            def finish_then_edit(src, dst):
+                vacuum_into(src, dst)
+                with contextlib.closing(sqlite3.connect(path)) as writer:
+                    writer.execute("UPDATE clipboard_history SET pinned = 1")
+                    writer.commit()
+                self.assertFalse(os.path.exists(path + "-wal"))
+                self.assertEqual(before.st_size, os.stat(path).st_size)
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                edited.append(Path(path).read_bytes())
+
+            with mock.patch("tools.secure_compact.vacuum_into", side_effect=finish_then_edit):
+                result = main(["--db", path, "--yes", "--drop-backup"])
+            self.assertEqual(1, len(edited))
+            self.assertEqual(EXIT_ACTIVE, result)
+            self.assertEqual(edited[0], Path(path).read_bytes())
+            self.assertFalse(glob.glob(path + ".compact-*.tmp"))
+            self.assertEqual(1, len(glob.glob(path + ".precompact-*.bak")))
+
+    def test_replaced_source_identity_blocks_publication_even_for_identical_bytes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "history.db")
+            _make_db_with_free_pages(path)
+            before = Path(path).read_bytes()
+
+            def finish_then_replace(src, dst):
+                vacuum_into(src, dst)
+                replacement = Path(temp_dir, "other.db")
+                replacement.write_bytes(before)
+                os.replace(replacement, path)
+
+            with mock.patch("tools.secure_compact.vacuum_into", side_effect=finish_then_replace):
+                self.assertEqual(EXIT_ACTIVE, main(["--db", path, "--yes"]))
+            self.assertEqual(before, Path(path).read_bytes())
+            self.assertFalse(glob.glob(path + ".compact-*.tmp"))
+
+    def test_rollback_journal_refuses_dry_run_and_replacement(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "history.db")
+            _make_db_with_free_pages(path)
+            journal = Path(path + "-journal")
+            journal.write_bytes(b"synthetic rollback journal")
+            before = Path(path).read_bytes()
+            for flags in ([], ["--yes"]):
+                with self.subTest(flags=flags):
+                    self.assertEqual(EXIT_ACTIVE, main(["--db", path] + flags))
+            self.assertEqual(before, Path(path).read_bytes())
+            self.assertEqual(b"synthetic rollback journal", journal.read_bytes())
+            self.assertEqual([], _companion_files(path))
+
+    def test_inaccessible_sidecar_fails_closed_before_backup(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "history.db")
+            _make_db_with_free_pages(path)
+            getsize = os.path.getsize
+
+            def denied(name):
+                if name == path + "-wal":
+                    raise PermissionError("synthetic stat failure")
+                return getsize(name)
+
+            with mock.patch("os.path.getsize", side_effect=denied):
+                self.assertEqual(EXIT_ERROR, main(["--db", path, "--yes"]))
+            self.assertEqual([], _companion_files(path))
+
+    def test_late_stat_error_or_unsupported_rename_preserves_source_and_backup(self):
+        for failure in ("late stat", "rename"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp_dir:
+                path = os.path.join(temp_dir, "history.db")
+                _make_db_with_free_pages(path)
+                before = Path(path).read_bytes()
+                getsize = os.path.getsize
+
+                def check_size(name, db=path, read_size=getsize):
+                    if name == db + "-journal" and glob.glob(db + ".compact-*.tmp"):
+                        raise PermissionError("synthetic late stat failure")
+                    return read_size(name)
+
+                if failure == "late stat":
+                    fault = mock.patch("os.path.getsize", side_effect=check_size)
+                else:
+                    fault = mock.patch("tools.secure_compact._replace_guarded", side_effect=PermissionError)
+                with fault:
+                    self.assertEqual(EXIT_ERROR, main(["--db", path, "--yes", "--drop-backup"]))
+                self.assertEqual(before, Path(path).read_bytes())
+                self.assertFalse(glob.glob(path + ".compact-*.tmp"))
+                self.assertEqual(1, len(glob.glob(path + ".precompact-*.bak")))
+
+    @unittest.skipUnless(os.name == "nt", "Windows file sharing")
+    def test_writer_cannot_open_source_during_atomic_replace(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "Test's 🗂 history.db")
+            _make_db_with_free_pages(path)
+            replace = secure_compact._replace_guarded
+            blocked = []
+
+            def try_writer(src, dst):
+                if str(dst) == path:
+                    with self.assertRaises(PermissionError), open(path, "r+b"):
+                        pass
+                    blocked.append(True)
+                return replace(src, dst)
+
+            with (
+                mock.patch("tools.secure_compact._replace_guarded", side_effect=try_writer),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(EXIT_OK, main(["--db", path, "--yes"]))
+            self.assertEqual([True], blocked)
+
     def test_vacuum_into_reads_without_sidecars(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             src = os.path.join(temp_dir, "src.db")

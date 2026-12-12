@@ -11,3 +11,14 @@ venv/
 *.log
 .claude/
 nul
+
+# Local clipboard history, SQLite recovery files and offline maintenance
+*.db-wal
+*.db-shm
+*.db-journal
+*.db*.corrupt-*
+*.db.precompact-*.bak*
+*.db.compact-*.tmp*
+privacy.json
+*.log.*
+.ruff_cache/

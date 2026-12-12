@@ -30,19 +30,24 @@ log = logging.getLogger(__name__)
 # Fix GetForegroundWindow to return pointer-sized HWND (not truncated c_int on x64)
 ctypes.windll.user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
 
-from app.config import (
-    DB_PATH, ICON_PATH, LOG_PATH, ensure_data_dir, load_privacy_settings, migrate_legacy_db,
-)
-from app.database import Database
-from app.clipboard_monitor import ClipboardMonitor
-from app.hotkey_manager import HotkeyManager
-from app.tray_icon import TrayIcon
-from app.paste_engine import PasteEngine
 from app.autostart import is_autostart_enabled, toggle_autostart
+from app.clipboard_monitor import ClipboardMonitor
+from app.config import (
+    DB_PATH,
+    ICON_PATH,
+    LOG_PATH,
+    ensure_data_dir,
+    load_privacy_settings,
+    migrate_legacy_db,
+)
 from app.create_icon import create_icon
+from app.database import Database
+from app.hotkey_manager import HotkeyManager
 from app.logging_setup import configure_logging
+from app.paste_engine import PasteEngine
 from app.recording_state import RecordingState
 from app.runtime_status import RuntimeStatusStore
+from app.tray_icon import TrayIcon
 
 
 class ClipboardHistoryApp:
@@ -96,6 +101,8 @@ class ClipboardHistoryApp:
             self.hotkey.start()
 
             if not self.hotkey.wait_ready():
+                # Do not let a late registration outlive the unavailable status.
+                self.hotkey.stop()
                 self._set_runtime_issue(
                     "hotkey",
                     "Hotkey unavailable",
@@ -187,7 +194,7 @@ class ClipboardHistoryApp:
         if not self._ui_running:
             return
         hotkey = getattr(self, "hotkey", None)
-        if hotkey is not None and hotkey.error_message is not None:
+        if hotkey is not None and not hotkey.registered:
             # Transient RegisterHotKey conflict (e.g. back-to-back restart
             # while the old thread still holds it): one retry per tray open.
             try:
@@ -195,10 +202,25 @@ class ClipboardHistoryApp:
             except Exception:
                 log.exception("Hotkey stop before retry failed")
             retry = HotkeyManager(on_activate=self._on_hotkey)
-            retry.start()
-            if retry.wait_ready():
-                self.hotkey = retry
+            # Shutdown must also be able to stop a registration still in flight.
+            self.hotkey = retry
+            if not self._ui_running:
+                return
+            try:
+                retry.start()
+                ready = retry.wait_ready()
+            except Exception:
+                log.exception("Hotkey retry failed")
+                ready = False
+            if ready and self._ui_running:
                 self._clear_runtime_issue("hotkey")
+            else:
+                retry.stop()
+                if not self._ui_running:
+                    return
+                self._set_runtime_issue(
+                    "hotkey", "Hotkey unavailable", retry.error_message, retry.error_code,
+                )
         # Capture foreground window on the tray thread before Tk shifts focus
         hwnd = ctypes.windll.user32.GetForegroundWindow()
         self._schedule_ui_callback(self.show_popup, hwnd)
@@ -218,6 +240,7 @@ class ClipboardHistoryApp:
         if self.popup is None:
             # Defer the themed UI import and widgets until history is requested.
             import customtkinter
+
             from app.popup_window import PopupWindow
 
             customtkinter.set_appearance_mode("Dark")
@@ -243,22 +266,22 @@ class ClipboardHistoryApp:
             try:
                 self.monitor.stop()
             except Exception:
-                pass
+                log.exception("Failed to stop monitor during shutdown")
         if self.hotkey:
             try:
                 self.hotkey.stop()
             except Exception:
-                pass
+                log.exception("Failed to stop hotkey during shutdown")
         if self.tray:
             try:
                 self.tray.stop()
             except Exception:
-                pass
+                log.exception("Failed to stop tray during shutdown")
         if self.db:
             try:
                 self.db.close()
             except Exception:
-                pass
+                log.exception("Failed to stop db during shutdown")
 
     def quit(self):
         log.info("Shutting down...")

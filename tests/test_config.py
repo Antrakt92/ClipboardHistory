@@ -1,13 +1,13 @@
-import sqlite3
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
-from contextlib import closing
 
-from app.config import migrate_legacy_db, load_privacy_settings
+from app.config import load_privacy_settings, migrate_legacy_db
 
 
 def make_legacy_database(path):
@@ -20,6 +20,71 @@ def make_legacy_database(path):
 
 
 class LegacyMigrationTests(unittest.TestCase):
+    def test_inaccessible_legacy_database_cannot_be_treated_as_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "legacy.db"
+            destination = Path(directory) / "history.db"
+            source.write_bytes(b"legacy fixture")
+            lstat = os.lstat
+
+            def inaccessible(path, *args, **kwargs):
+                if path == source:
+                    raise PermissionError("synthetic access failure")
+                return lstat(path, *args, **kwargs)
+
+            # exists() returns False for both access denial and a missing file.
+            with (
+                mock.patch("app.config.os.path.exists", return_value=False),
+                mock.patch("app.config.os.lstat", side_effect=inaccessible),
+                mock.patch("app.config.sqlite3.connect") as connect,
+                self.assertLogs("app.config", level="ERROR"),
+                self.assertRaises(PermissionError),
+            ):
+                migrate_legacy_db(source, destination)
+            connect.assert_not_called()
+            self.assertFalse(destination.exists())
+            self.assertEqual(b"legacy fixture", source.read_bytes())
+
+    def test_migration_refuses_orphaned_destination_sidecars(self):
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "legacy.db"
+                destination = Path(directory) / "data" / "history.db"
+                destination.parent.mkdir()
+                sidecar = destination.parent / (destination.name + suffix)
+                sidecar.write_bytes(b"recovery fixture")
+                with closing(make_legacy_database(source)) as conn:
+                    with (
+                        self.assertLogs("app.config", level="ERROR"),
+                        self.assertRaisesRegex(sqlite3.OperationalError, "sidecar"),
+                    ):
+                        migrate_legacy_db(source, destination)
+                    self.assertEqual("synthetic WAL record", conn.execute("SELECT value FROM fixture").fetchone()[0])
+                self.assertEqual([sidecar], list(destination.parent.iterdir()))
+                self.assertEqual(b"recovery fixture", sidecar.read_bytes())
+
+    def test_sidecar_appearing_during_backup_blocks_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "legacy.db"
+            destination = Path(directory) / "data" / "history.db"
+            sidecar = destination.parent / "history.db-wal"
+            connect = sqlite3.connect
+
+            def connect_during_migration(*args, **kwargs):
+                if kwargs.get("uri"):
+                    sidecar.write_bytes(b"concurrent recovery fixture")
+                return connect(*args, **kwargs)
+
+            with (
+                closing(make_legacy_database(source)),
+                mock.patch("app.config.sqlite3.connect", side_effect=connect_during_migration),
+                self.assertLogs("app.config", level="ERROR"),
+                self.assertRaisesRegex(sqlite3.OperationalError, "sidecar"),
+            ):
+                migrate_legacy_db(source, destination)
+            self.assertEqual([sidecar], list(destination.parent.iterdir()))
+            self.assertEqual(b"concurrent recovery fixture", sidecar.read_bytes())
+
     def test_staged_integrity_failure_preserves_source_without_publication(self):
         class InvalidSnapshotConnection(sqlite3.Connection):
             def execute(self, sql, *args):
@@ -39,9 +104,12 @@ class LegacyMigrationTests(unittest.TestCase):
                 return connect(path, factory=InvalidSnapshotConnection, **kwargs)
 
             try:
-                with mock.patch("app.config.sqlite3.connect", side_effect=connect_for_validation), self.assertLogs("app.config", level="ERROR"):
-                    with self.assertRaisesRegex(sqlite3.DatabaseError, "integrity validation"):
-                        migrate_legacy_db(str(source), str(destination))
+                with (
+                    mock.patch("app.config.sqlite3.connect", side_effect=connect_for_validation),
+                    self.assertLogs("app.config", level="ERROR"),
+                    self.assertRaisesRegex(sqlite3.DatabaseError, "integrity validation"),
+                ):
+                    migrate_legacy_db(str(source), str(destination))
                 self.assertFalse(destination.exists())
                 self.assertTrue(source.exists())
                 self.assertEqual([], list(destination.parent.iterdir()))
@@ -71,9 +139,12 @@ class LegacyMigrationTests(unittest.TestCase):
             destination = Path(temp_dir) / "data" / "history.db"
             conn = make_legacy_database(source)
             try:
-                with mock.patch("app.config.os.rename", side_effect=OSError("synthetic publication failure")), self.assertLogs("app.config", level="ERROR"):
-                    with self.assertRaises(OSError):
-                        migrate_legacy_db(str(source), str(destination))
+                with (
+                    mock.patch("app.config.os.rename", side_effect=OSError("synthetic publication failure")),
+                    self.assertLogs("app.config", level="ERROR"),
+                    self.assertRaises(OSError),
+                ):
+                    migrate_legacy_db(str(source), str(destination))
                 self.assertFalse(destination.exists())
                 self.assertTrue(source.exists())
                 self.assertEqual("synthetic WAL record", conn.execute("SELECT value FROM fixture").fetchone()[0])
@@ -118,9 +189,12 @@ class LegacyMigrationTests(unittest.TestCase):
                 rename(staged, target)
 
             try:
-                with mock.patch("app.config.os.rename", side_effect=publish_with_racing_destination), self.assertLogs("app.config", level="ERROR"):
-                    with self.assertRaises(FileExistsError):
-                        migrate_legacy_db(str(source), str(destination))
+                with (
+                    mock.patch("app.config.os.rename", side_effect=publish_with_racing_destination),
+                    self.assertLogs("app.config", level="ERROR"),
+                    self.assertRaises(FileExistsError),
+                ):
+                    migrate_legacy_db(str(source), str(destination))
                 self.assertEqual(b"concurrent destination fixture", destination.read_bytes())
                 self.assertTrue(source.exists())
                 self.assertEqual([destination], list(destination.parent.iterdir()))
@@ -133,9 +207,12 @@ class LegacyMigrationTests(unittest.TestCase):
             destination = Path(temp_dir) / "data" / "history.db"
             conn = make_legacy_database(source)
             try:
-                with mock.patch("app.config.time.monotonic", side_effect=[0, 31]), self.assertLogs("app.config", level="ERROR"):
-                    with self.assertRaisesRegex(sqlite3.OperationalError, "time limit"):
-                        migrate_legacy_db(str(source), str(destination))
+                with (
+                    mock.patch("app.config.time.monotonic", side_effect=[0, 31]),
+                    self.assertLogs("app.config", level="ERROR"),
+                    self.assertRaisesRegex(sqlite3.OperationalError, "time limit"),
+                ):
+                    migrate_legacy_db(str(source), str(destination))
                 self.assertFalse(destination.exists())
                 self.assertEqual([], list(destination.parent.iterdir()))
                 self.assertEqual("synthetic WAL record", conn.execute("SELECT value FROM fixture").fetchone()[0])
@@ -157,6 +234,23 @@ class PrivacySettingsTests(unittest.TestCase):
             settings = load_privacy_settings(path)
         self.assertEqual(7, settings["retention_days"])
         self.assertEqual(("privateapp.exe", "editor.exe"), settings["excluded_processes"])
+
+    def test_exclusions_require_literal_windows_executable_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "privacy.json"
+            invalid = (
+                "*.exe", "bad?.exe", 'bad".exe', "bad<.exe", "bad>.exe", "bad|.exe",
+                "bad\x00.exe", "bad\x1f.exe", "NUL.exe", "com1.worker.exe", "LPT².EXE",
+            )
+            for name in invalid:
+                with self.subTest(name=name):
+                    path.write_text(json.dumps({"excluded_processes": [name]}), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        load_privacy_settings(path)
+            names = ["My Editor (64).EXE", "my editor (64).exe", "Тест.v2.exe", "COM10.exe"]
+            path.write_text(json.dumps({"excluded_processes": names}), encoding="utf-8")
+            self.assertEqual(("my editor (64).exe", "тест.v2.exe", "com10.exe"),
+                             load_privacy_settings(path)["excluded_processes"])
 
     def test_invalid_settings_fail_closed(self):
         bad_values = [

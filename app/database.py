@@ -7,8 +7,18 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from app.config import (DB_PATH, MAX_HISTORY_SIZE, MAX_CONTENT_LENGTH, MAX_IMAGE_BYTES, PREVIEW_LENGTH,
-                      DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS)
+from app.config import (
+    DB_PATH,
+    DB_SIDECAR_SUFFIXES,
+    DEFAULT_RETENTION_DAYS,
+    MAX_CONTENT_LENGTH,
+    MAX_HISTORY_SIZE,
+    MAX_IMAGE_BYTES,
+    MAX_RETENTION_DAYS,
+    PREVIEW_LENGTH,
+    check_new_db_sidecars,
+    db_file_exists,
+)
 
 log = logging.getLogger(__name__)
 
@@ -83,28 +93,41 @@ class Database:
     def _is_duplicate_text(row, content_type, content_hash, stored_content):
         if not row or row["content_type"] != content_type:
             return False
-        if "content_hash" in row.keys() and row["content_hash"]:
+        columns = row.keys()  # sqlite3.Row membership tests values.
+        if "content_hash" in columns and row["content_hash"]:
             return row["content_hash"] == content_hash
         return row["content"] == stored_content
 
     @staticmethod
     def _quarantine_db_files(db_path):
         timestamp = time.strftime("%Y%m%d%H%M%S")
-        for path in (db_path, db_path + "-wal", db_path + "-shm"):
-            if not os.path.exists(path):
-                continue
-            quarantine_path = f"{path}.corrupt-{timestamp}"
+        moved = []
+        try:
+            paths = [f"{db_path}{ext}" for ext in ("", *DB_SIDECAR_SUFFIXES)]
+            tag = f".corrupt-{timestamp}"
             suffix = 1
-            while os.path.exists(quarantine_path):
+            while any(db_file_exists(path + tag) for path in paths):
                 suffix += 1
-                quarantine_path = f"{path}.corrupt-{timestamp}-{suffix}"
-            try:
-                os.replace(path, quarantine_path)
-                log.warning("Quarantined corrupt database file %s -> %s", path, quarantine_path)
-            except OSError as exc:
+                tag = f".corrupt-{timestamp}-{suffix}"
+            for path in paths:
+                if db_file_exists(path):
+                    # Windows rename refuses a file created after our collision check.
+                    os.rename(path, path + tag)
+                    moved.append((path, path + tag))
+        except OSError as exc:
+            incomplete = False
+            for original, quarantined in reversed(moved):
+                try:
+                    os.rename(quarantined, original)
+                except OSError:
+                    incomplete = True
+                    log.exception("Could not restore a quarantined history file")
+            if incomplete:
                 raise sqlite3.DatabaseError(
-                    f"Failed to quarantine corrupt database file {path}: {exc}"
+                    "History quarantine rollback incomplete. Keep all files for recovery."
                 ) from exc
+            raise sqlite3.DatabaseError("Failed to quarantine corrupt history files") from exc
+        log.warning("Quarantined %d history files with suffix %s", len(moved), tag)
 
     @classmethod
     def _open_or_recreate(cls, db_path):
@@ -112,6 +135,8 @@ class Database:
         db_dir = os.path.dirname(os.path.abspath(db_path))
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
+        if db_path != ":memory:" and not db_file_exists(db_path):
+            check_new_db_sidecars(db_path)
 
         conn = None
         try:
@@ -125,17 +150,14 @@ class Database:
                 conn.close()
             # A lock, permission error or unavailable disk must never rename valid history.
             error_code = getattr(exc, "sqlite_errorcode", 0)
-            is_corrupt = isinstance(exc, _CorruptDatabase) or (error_code & 0xFF) in (11, 26)
-            if not error_code:
-                # Python 3.8-3.10 do not expose SQLite result codes on exceptions.
-                is_corrupt = is_corrupt or str(exc) in (
-                    "database disk image is malformed", "file is not a database"
-                )
+            is_corrupt = isinstance(exc, _CorruptDatabase) or (error_code & 0xFF) in (
+                sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB,
+            )
             if not is_corrupt:
                 raise
             log.warning("Database corrupted, recreating: %s", db_path)
             cls._quarantine_db_files(db_path)
-
+            check_new_db_sidecars(db_path)
             fresh_conn = sqlite3.connect(db_path, check_same_thread=False)
             try:
                 result = fresh_conn.execute("PRAGMA integrity_check").fetchone()[0]
@@ -338,8 +360,10 @@ class Database:
 
         folded_query = search_query.casefold()
         return (
-            "WHERE unicode_contains(content, ?) "
-            "OR (content_type = 'image' AND unicode_contains(preview, ?))",
+            (
+                "WHERE unicode_contains(content, ?) "
+                "OR (content_type = 'image' AND unicode_contains(preview, ?))"
+            ),
             (folded_query, folded_query),
         )
 
@@ -456,20 +480,20 @@ class Database:
         with self.lock:
             if self._closed:
                 return
-            self.conn.execute(
-                "DELETE FROM clipboard_history WHERE id = ?", (entry_id,)
-            )
-            self.conn.commit()
+            with self._write_transaction_unlocked():
+                self.conn.execute(
+                    "DELETE FROM clipboard_history WHERE id = ?", (entry_id,)
+                )
 
     def touch_entry(self, entry_id):
         with self.lock:
             if self._closed:
                 return
-            self.conn.execute(
-                "UPDATE clipboard_history SET timestamp = ? WHERE id = ?",
-                (time.time(), entry_id)
-            )
-            self.conn.commit()
+            with self._write_transaction_unlocked():
+                self.conn.execute(
+                    "UPDATE clipboard_history SET timestamp = ? WHERE id = ?",
+                    (time.time(), entry_id)
+                )
 
     def toggle_pin(self, entry_id):
         with self.lock:
@@ -486,23 +510,19 @@ class Database:
         with self.lock:
             if self._closed:
                 return 0
-            cursor = self.conn.execute(
-                "DELETE FROM clipboard_history WHERE pinned = 0"
-            )
-            self.conn.commit()
+            with self._write_transaction_unlocked():
+                cursor = self.conn.execute("DELETE FROM clipboard_history WHERE pinned = 0")
             self._checkpoint()
-            deleted = cursor.rowcount
-        return deleted
+            return cursor.rowcount
 
     def clear_all(self):
         with self.lock:
             if self._closed:
                 return 0
-            cursor = self.conn.execute("DELETE FROM clipboard_history")
-            self.conn.commit()
+            with self._write_transaction_unlocked():
+                cursor = self.conn.execute("DELETE FROM clipboard_history")
             self._checkpoint()
-            deleted = cursor.rowcount
-        return deleted
+            return cursor.rowcount
 
     def _cleanup_unlocked(self):
         """Apply the unpinned cap inside the caller's write transaction."""

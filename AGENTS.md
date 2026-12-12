@@ -1,70 +1,44 @@
-# Project Rules - ClipboardHistory
+# Clipboard History
 
-Global Codex rules apply. This is a Windows clipboard manager, so privacy,
-Win32 lifecycle behavior, and safe persistence matter more than UI polish.
+Windows desktop app. `main.pyw` acquires the single-instance mutex at import.
+Read [README](README.md) and the [open backlog](audit.md) before planning.
+For behavior or storage changes also read [the reference](docs/REFERENCE.md)
+and the [component map and checks](CONTRIBUTING.md). Dated audits are historical.
 
-## Session Start
+## Working safely
 
-1. Read `README.md` for current behavior and component map.
-2. Read `audit.md` before planning non-trivial work; it is the forward-looking
-   backlog for confirmed bugs, privacy gaps, and test gaps.
-3. Check `git status --short --branch` before edits.
+- Use synthetic content and temporary databases. Never inspect a personal
+  clipboard, history, privacy file, log or backup for routine verification.
+  Keep payloads, paths from copied files and raw decoder errors out of logs,
+  tests, commits and issue reports.
+- Mock the mutex before loading `main.pyw` and isolate Win32, Tk, registry and
+  launcher effects in tests. Redirect `APPDATA` and `LOCALAPPDATA` before
+  imports. An old database next to the entry point is a separate migration
+  source. For live checks use a disposable Windows session and a clean copy.
+- Starting capture, restarting the personal app, changing autostart, clearing
+  history or compacting a real database requires a specific user request.
+  Never remove recovery files to get past a startup or maintenance refusal.
 
-## Project Profile
+## Change boundaries
 
-- Python Windows desktop app; `main.pyw` is the entry point.
-- Modules live under `app/`: clipboard monitor, hotkey manager, popup UI,
-  paste engine, SQLite storage, tray icon, autostart, and config.
-- Captures text and images; stores history in SQLite; runs from tray; uses
-  Win32 clipboard/hotkey APIs.
-
-## Risk Areas
-
-- Clipboard contents can contain secrets, private images, file paths, project
-  names, and credentials. Do not log or expose real clipboard content in tests,
-  docs, or issue examples.
-- Preserve the ignore-next/paste flow so selecting an old entry does not
-  immediately re-record itself as a new copy.
-- Win32 and GUI behavior may need manual smoke checks even when pure logic tests
-  pass.
-- Verify file clipboard (`CF_HDROP`) support against current code, hard tests,
-  and `audit.md` before claiming it; a historical backlog label is not current
-  product evidence.
+- In `app/clipboard_monitor.py` preserve opt-out markers, pause, exclusions,
+  unknown-owner handling, bounded DIB conversion and suppression of our own
+  writes. Copied file paths are text. Keep the distinction visible on paste.
+- In `app/paste_engine.py` preserve focus, modifier and clipboard sequence checks.
+  Never send input after cancellation. Keep Tk work on the UI thread, reject
+  stale search results and bound stored PNG decoding through `app/stored_image.py`.
+- In `app/config.py` and `app/database.py` preserve pins, transaction rollback,
+  verified migration and SQLite recovery files. Treat `tools/secure_compact.py`
+  as offline maintenance. Test with an explicit synthetic `--db` even for dry runs.
 
 ## Verification
 
-Use the commands listed in `audit.md`:
+For prose alone check links, commands, facts and `git diff --check`. For code
+changes reproduce the failure, add focused regressions and run the complete
+[Windows checks](CONTRIBUTING.md#checks) from the repository root. Check both
+Python versions in [CI](.github/workflows/check.yml) for compatibility changes.
+Review changed and untracked files for private artifacts before staging.
 
-```powershell
-python -m unittest discover -s tests
-python -m compileall -q main.pyw app tests
-python -m ruff check .
-git diff --check
-```
-
-If `ruff` is not installed in the active environment, run the available Python
-checks and report the skipped linter explicitly.
-
-For clipboard, tray, hotkey, autostart, or paste behavior, add a concise manual
-Windows smoke checklist to the final response because those paths are not fully
-covered by automated tests.
-
-## Implementation Guidance
-
-- Prefer pure helper extraction only when it unlocks tests or removes real
-  duplicated behavior; avoid aesthetic refactors in GUI shell code.
-- Add regression tests for storage, privacy, truncation, paste flow, and helper
-  logic when practical.
-- During authorized implementation, update `audit.md` for in-scope confirmed
-  closures or findings. Read-only reviews report findings without editing it.
-
-## Git
-
-- Stage only files changed for the current task.
-- Do not add AI co-author trailers.
-
-## Scoped Verification
-
-Instruction-only edits need path/command checks and diff review. Do not launch
-clipboard capture, modify autostart, or purge the user's history to verify prose.
-Runtime smoke tests use synthetic content and preserve the real database.
+Keep confirmed open work in [audit.md](audit.md) during implementation.
+For clipboard, tray, hotkey, autostart or paste changes include a short Windows
+smoke checklist in the handoff. Report which live checks are still unobserved.

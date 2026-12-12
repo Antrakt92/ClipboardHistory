@@ -2,20 +2,31 @@
 
 [Overview](README.md) · [Usage and privacy reference](docs/REFERENCE.md)
 
-## Set up and check
+## Checks
 
-Follow the README's virtual-environment setup. From the repository root, run:
+From a clean Windows checkout, follow the [installation steps](README.md#installation)
+through dependency installation. Leave the app closed. Install Ruff in the
+development environment, then run these checks in PowerShell.
 
 ```powershell
-.venv\Scripts\python -m unittest discover -s tests
-.venv\Scripts\python -m compileall -q main.pyw app tests tools
-.venv\Scripts\python -m ruff check .
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: ruff==0.17.7
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -m py_compile main.pyw
+.\.venv\Scripts\python.exe -m compileall -q app tests tools
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m unittest discover -s tests
 git diff --check
 ```
 
-Ruff is a development check; report it separately if it is unavailable.
-Use synthetic content for tests. Do not start clipboard capture or modify real
-history, autostart or privacy settings just to verify documentation.
+[Windows CI](.github/workflows/check.yml) runs the Python checks on 3.11 and 3.14.
+Use CPython with Tcl/Tk and the Windows .NET Framework compiler. The launcher
+test builds a temporary executable and starts a synthetic script. It does
+not change your startup entry. For isolated tests point `APPDATA` and
+`LOCALAPPDATA` at fresh temporary folders in the test process before import.
+
+Use synthetic data only. Keep real clipboard contents, application data,
+registry keys and autostart untouched. For manual checks use an isolated
+Windows profile. See [the backlog](audit.md) for the live checks.
 
 ## Source layout
 
@@ -29,7 +40,10 @@ history, autostart or privacy settings just to verify documentation.
 | `app/database.py` | SQLite CRUD with thread-safe locking, image BLOB storage |
 | `app/tray_icon.py` | System tray icon and menu via pystray |
 | `app/autostart.py` | Windows registry auto-start management |
-| `app/config.py` | All constants and paths |
+| `app/config.py` | Paths, privacy settings and legacy migration |
+| `app/stored_image.py` | Size and format checks for stored PNG images |
+| `app/startup_launcher.py` | Build and verify the Windows sign-in launcher |
+| `tools/secure_compact.py` | Offline SQLite compaction and backup checks |
 
 ## Submit a change
 

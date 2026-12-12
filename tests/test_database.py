@@ -6,12 +6,13 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
 from app.config import MAX_CONTENT_LENGTH, MAX_HISTORY_SIZE, MAX_IMAGE_BYTES
-from app.database import Database, MAX_RETENTION_DAYS
-
+from app.database import MAX_RETENTION_DAYS, Database
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -314,9 +315,11 @@ class DatabaseTests(unittest.TestCase):
                     expire()
                     raise sqlite3.OperationalError("synthetic failure after expiration")
 
-                with mock.patch.object(db, "_maybe_expire", side_effect=expire_then_fail):
-                    with self.assertRaises(sqlite3.OperationalError):
-                        db.add_entry("new fixture")
+                with (
+                    mock.patch.object(db, "_maybe_expire", side_effect=expire_then_fail),
+                    self.assertRaises(sqlite3.OperationalError),
+                ):
+                    db.add_entry("new fixture")
 
                 self.assertEqual(0, db._last_expire_time)
                 self.assertEqual(["expired fixture"], [row["preview"] for row in db.get_history()])
@@ -329,9 +332,12 @@ class DatabaseTests(unittest.TestCase):
                 path = os.path.join(temp_dir, "history.db")
                 db = Database(path)
                 try:
-                    with mock.patch.object(db, "_cleanup_unlocked", side_effect=sqlite3.OperationalError("synthetic retention failure")):
-                        with self.assertRaises(sqlite3.OperationalError):
-                            db.add_entry(content, kind, image_data)
+                    failure = sqlite3.OperationalError("synthetic retention failure")
+                    with (
+                        mock.patch.object(db, "_cleanup_unlocked", side_effect=failure),
+                        self.assertRaises(sqlite3.OperationalError),
+                    ):
+                        db.add_entry(content, kind, image_data)
                 finally:
                     db.close()
                 reopened = Database(path)
@@ -347,12 +353,45 @@ class DatabaseTests(unittest.TestCase):
                 with db.conn:
                     insert_text_entry(db, "pinned fixture", pinned=1)
                 entry_id = db.get_history()[0]["id"]
-                with mock.patch.object(db, "_cleanup_unlocked", side_effect=sqlite3.OperationalError("synthetic retention failure")):
-                    with self.assertRaises(sqlite3.OperationalError):
-                        db.toggle_pin(entry_id)
+                failure = sqlite3.OperationalError("synthetic retention failure")
+                with (
+                    mock.patch.object(db, "_cleanup_unlocked", side_effect=failure),
+                    self.assertRaises(sqlite3.OperationalError),
+                ):
+                    db.toggle_pin(entry_id)
                 self.assertEqual(1, db.get_entry(entry_id)["pinned"])
             finally:
                 db.close()
+
+    def test_failed_commit_is_rolled_back_before_the_next_write(self):
+        def deny_commit(action, command, *_):
+            if action == sqlite3.SQLITE_TRANSACTION and command == "COMMIT":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        for operation in ("delete_entry", "touch_entry", "clear_unpinned", "clear_all"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "history.db"
+                with closing(Database(path)) as db:
+                    with db.conn:
+                        insert_text_entry(db, "original", timestamp=time.time() - 60)
+                    entry_id = db.get_history()[0]["id"]
+                    original = db.get_entry(entry_id)
+                    args = (entry_id,) if operation in ("delete_entry", "touch_entry") else ()
+                    db.conn.set_authorizer(deny_commit)
+                    try:
+                        with mock.patch.object(db, "_checkpoint") as checkpoint:
+                            with self.assertRaises(sqlite3.DatabaseError):
+                                getattr(db, operation)(*args)
+                            checkpoint.assert_not_called()
+                    finally:
+                        db.conn.set_authorizer(None)
+                    pending = db.conn.in_transaction
+                    self.assertTrue(db.add_entry("subsequent write"))
+                with closing(Database(path)) as reopened:
+                    self.assertEqual(original, reopened.get_entry(entry_id))
+                    self.assertEqual(2, reopened.get_history_count())
+                self.assertFalse(pending)
 
     def test_insert_and_retention_use_one_commit(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -420,34 +459,22 @@ class DatabaseTests(unittest.TestCase):
                 self.assertGreater(free_before, 0)
 
                 barrier = threading.Barrier(3)
-                results = {}
-                errors = []
 
                 def read_page():
-                    try:
-                        barrier.wait(timeout=5)
-                        results["page"] = db.get_history_page(limit=10)
-                    except BaseException as exc:
-                        errors.append(exc)
+                    barrier.wait(timeout=5)
+                    return db.get_history_page(limit=10)
 
                 def write_image():
-                    try:
-                        barrier.wait(timeout=5)
-                        results["write"] = db.add_entry("", "image", image_data=b"new" + b"y" * (2 * 1024 * 1024))
-                    except BaseException as exc:
-                        errors.append(exc)
+                    barrier.wait(timeout=5)
+                    return db.add_entry("", "image", image_data=b"new" + b"y" * (2 * 1024 * 1024))
 
-                threads = [threading.Thread(target=read_page), threading.Thread(target=write_image)]
-                for thread in threads:
-                    thread.start()
-                barrier.wait(timeout=5)
-                for thread in threads:
-                    thread.join(timeout=10)
-                    self.assertFalse(thread.is_alive())
+                with ThreadPoolExecutor(max_workers=2) as workers:
+                    reader = workers.submit(read_page)
+                    writer = workers.submit(write_image)
+                    barrier.wait(timeout=5)
+                    self.assertIn(reader.result(timeout=10)[1], (0, 1))
+                    self.assertTrue(writer.result(timeout=10))
                 db.conn.set_trace_callback(None)
-                self.assertFalse(errors)
-                self.assertTrue(results["write"])
-                self.assertIn(results["page"][1], (0, 1))
                 self.assertEqual(1, db.get_history_count())
                 self.assertLess(db.conn.execute("PRAGMA freelist_count").fetchone()[0], free_before)
                 self.assertFalse(any("VACUUM" in statement.upper() for statement in statements))
@@ -468,8 +495,6 @@ class DatabaseTests(unittest.TestCase):
             resume = threading.Event()
             close_started = threading.Event()
             close_finished = threading.Event()
-            errors = []
-            results = {}
             original_cleanup = db._cleanup_unlocked
 
             def held_cleanup():
@@ -478,47 +503,30 @@ class DatabaseTests(unittest.TestCase):
                     raise TimeoutError("synthetic writer did not resume")
                 original_cleanup()
 
-            def write_image():
-                try:
-                    results["write"] = db.add_entry("", "image", image_data=b"synthetic image")
-                except BaseException as exc:
-                    errors.append(exc)
-
-            def read_page():
-                try:
-                    results["page"] = db.get_history_page()
-                except BaseException as exc:
-                    errors.append(exc)
-
             def close_db():
                 close_started.set()
                 try:
                     db.close()
-                except BaseException as exc:
-                    errors.append(exc)
                 finally:
                     close_finished.set()
 
-            with mock.patch.object(db, "_cleanup_unlocked", side_effect=held_cleanup):
-                writer = threading.Thread(target=write_image)
-                reader = threading.Thread(target=read_page)
-                closer = threading.Thread(target=close_db)
+            with (
+                mock.patch.object(db, "_cleanup_unlocked", side_effect=held_cleanup),
+                ThreadPoolExecutor(max_workers=3) as workers,
+            ):
+                writer = workers.submit(db.add_entry, "", "image", image_data=b"synthetic image")
                 try:
-                    writer.start()
                     self.assertTrue(in_transaction.wait(5))
-                    reader.start()
-                    closer.start()
+                    reader = workers.submit(db.get_history_page)
+                    closer = workers.submit(close_db)
                     self.assertTrue(close_started.wait(5))
                     self.assertFalse(close_finished.wait(0.05))
                 finally:
                     resume.set()
-                    for thread in (writer, reader, closer):
-                        if thread.ident is not None:
-                            thread.join(timeout=10)
-                            self.assertFalse(thread.is_alive())
-            self.assertFalse(errors)
-            self.assertTrue(results["write"])
-            self.assertIn(results["page"][1], (0, 1))
+                self.assertTrue(writer.result(timeout=10))
+                self.assertIn(reader.result(timeout=10)[1], (0, 1))
+                closer.result(timeout=10)
+                self.assertTrue(close_finished.is_set())
             reopened = Database(path)
             try:
                 self.assertEqual(1, reopened.get_history_count())
@@ -531,11 +539,12 @@ class DatabaseTests(unittest.TestCase):
             create_legacy_db(db_path)
             original = Path(db_path).read_bytes()
             for message in ("database is locked", "disk I/O error", "unable to open database file"):
-                with self.subTest(message=message), mock.patch(
-                    "app.database.sqlite3.connect", side_effect=sqlite3.OperationalError(message)
+                with (
+                    self.subTest(message=message),
+                    mock.patch("app.database.sqlite3.connect", side_effect=sqlite3.OperationalError(message)),
+                    self.assertRaises(sqlite3.OperationalError),
                 ):
-                    with self.assertRaises(sqlite3.OperationalError):
-                        Database(db_path)
+                    Database(db_path)
                 self.assertEqual(original, Path(db_path).read_bytes())
                 self.assertEqual([], list(Path(temp_dir).glob("*.corrupt-*")))
 
@@ -573,6 +582,95 @@ class DatabaseTests(unittest.TestCase):
                 self.assertEqual(0, full_entry["truncated"])
             finally:
                 db.close()
+
+    def test_first_open_refuses_orphaned_sidecars_without_touching_them(self):
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "history.db"
+                sidecar = Path(directory) / ("history.db" + suffix)
+                sidecar.write_bytes(b"recovery fixture")
+                with self.assertRaisesRegex(sqlite3.OperationalError, "sidecar"):
+                    Database(path).close()
+                self.assertEqual([sidecar], list(path.parent.iterdir()))
+                self.assertEqual(b"recovery fixture", sidecar.read_bytes())
+
+    def test_quarantine_rolls_back_in_reverse_without_replacing_concurrent_files(self):
+        for collision in (False, True):
+            with self.subTest(collision=collision):
+                self._assert_quarantine_rollback(collision)
+
+    def _assert_quarantine_rollback(self, collision):
+        with tempfile.TemporaryDirectory() as directory:
+            main = Path(directory) / "history.db"
+            wal = main.with_name("history.db-wal")
+            journal = main.with_name("history.db-journal")
+            main.write_bytes(b"main")
+            wal.write_bytes(b"wal")
+            journal.write_bytes(b"journal")
+            restored = []
+            rename = os.rename
+
+            def blocked_move(source, target):
+                if Path(source) == journal:
+                    if collision:
+                        wal.write_bytes(b"new wal")
+                    raise PermissionError("synthetic locked journal")
+                if Path(target) in (wal, main):
+                    restored.append(Path(target))
+                rename(source, target)
+
+            with (
+                mock.patch("app.database.os.rename", side_effect=blocked_move),
+                mock.patch("app.database.os.replace", side_effect=blocked_move),
+                mock.patch("app.database.log.exception") as recovery_error,
+                self.assertRaises(sqlite3.DatabaseError) as failure,
+            ):
+                Database._quarantine_db_files(main)
+            self.assertEqual(collision, recovery_error.called)
+            self.assertEqual([wal, main], restored)
+            self.assertEqual(b"main", main.read_bytes())
+            self.assertEqual(b"journal", journal.read_bytes())
+            self.assertEqual(b"new wal" if collision else b"wal", wal.read_bytes())
+            remaining = list(main.parent.glob("*.corrupt-*"))
+            if collision:
+                self.assertIn("rollback", str(failure.exception))
+                self.assertEqual([b"wal"], [item.read_bytes() for item in remaining])
+            else:
+                self.assertEqual([], remaining)
+
+    def test_quarantine_never_overwrites_a_concurrently_created_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            main = Path(directory) / "history.db"
+            main.write_bytes(b"original")
+
+            def race(move):
+                def move_after_collision(source, target):
+                    Path(target).write_bytes(b"concurrent")
+                    move(source, target)
+                return move_after_collision
+
+            with (
+                mock.patch("app.database.os.rename", side_effect=race(os.rename)),
+                mock.patch("app.database.os.replace", side_effect=race(os.replace)),
+                self.assertRaises(sqlite3.DatabaseError),
+            ):
+                Database._quarantine_db_files(main)
+            self.assertEqual(b"original", main.read_bytes())
+            quarantine, = main.parent.glob("*.corrupt-*")
+            self.assertEqual(b"concurrent", quarantine.read_bytes())
+
+    def test_quarantine_keeps_all_sqlite_recovery_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.db"
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                (path.parent / (path.name + suffix)).write_bytes(b"fixture" + suffix.encode())
+            with self.assertLogs("app.database", level="WARNING"):
+                Database._quarantine_db_files(str(path))
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                filename = path.name + suffix
+                self.assertFalse((path.parent / filename).exists())
+                quarantined, = path.parent.glob(filename + ".corrupt-*")
+                self.assertEqual(b"fixture" + suffix.encode(), quarantined.read_bytes())
 
     def test_corrupt_database_is_quarantined_and_recreated(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1010,12 +1108,11 @@ class DatabaseTests(unittest.TestCase):
             env = os.environ.copy()
             env["APPDATA"] = temp_dir
             subprocess.run(
-                [sys.executable, "-c", "import app.config"],
+                [sys.executable, "-B", "-c", "import app.config"],
                 cwd=ROOT,
                 env=env,
                 check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
             )
 

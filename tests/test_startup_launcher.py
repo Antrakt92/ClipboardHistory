@@ -1,10 +1,10 @@
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import win32api
@@ -34,7 +34,7 @@ class StartupLauncherTests(unittest.TestCase):
             launcher = startup_launcher.ensure_launcher()
             translations = win32api.GetFileVersionInfo(launcher, r"\VarFileInfo\Translation")
             language, codepage = translations[0]
-            field = r"\StringFileInfo\%04x%04x\FileDescription" % (language, codepage)
+            field = rf"\StringFileInfo\{language:04x}{codepage:04x}\FileDescription"
             self.assertEqual(win32api.GetFileVersionInfo(launcher, field), "ClipboardHistory")
             version = win32api.GetFileVersionInfo(launcher, "\\")
             self.assertEqual(version["FileVersionMS"], (1 << 16) | 1)
@@ -48,16 +48,19 @@ class StartupLauncherTests(unittest.TestCase):
             script.write_text("import json,os,pathlib,sys\n"
                               "pathlib.Path('result.json').write_text(json.dumps([sys.argv,os.getcwd()]))\n",
                               encoding="utf-8")
-            check = subprocess.run([launcher, "--check", sys.executable, str(script)], timeout=10)
+            check = subprocess.run([launcher, "--check", sys.executable, str(script)], timeout=10, check=True)
             self.assertEqual(check.returncode, 0)
             self.assertFalse(output.exists())
-            result = subprocess.run([launcher, "--wait", sys.executable, str(script)], timeout=10)
+            result = subprocess.run([launcher, "--wait", sys.executable, str(script)], timeout=10, check=True)
             self.assertEqual(result.returncode, 0)
             argv, cwd = json.loads(output.read_text())
             self.assertEqual(argv, [str(script)])
-            self.assertEqual(Path(cwd), Path(directory))
+            # A runner may use an 8.3 alias for TEMP while GetCurrentDirectory
+            # returns the long path. Verify the actual directory and script.
+            self.assertTrue(Path(cwd).samefile(directory), (cwd, directory))
+            self.assertTrue((Path(cwd) / script.name).samefile(script))
             self.assertNotEqual(subprocess.run([launcher, "--check", sys.executable, str(script) + ".missing"],
-                                              timeout=10).returncode, 0)
+                                              timeout=10, check=False).returncode, 0)
             with mock.patch.object(startup_launcher.subprocess, "run") as compile_again:
                 self.assertEqual(startup_launcher.ensure_launcher(), launcher)
             compile_again.assert_not_called()

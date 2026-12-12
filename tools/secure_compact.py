@@ -4,7 +4,7 @@ Explicit offline workflow for CH-AUDIT-009: deleting or expiring entries
 leaves SQLite free pages that later rows reuse, and the app no longer runs
 an automatic ``VACUUM`` (it stalled the UI path). This tool compacts a
 **closed** database file so the *active* file no longer carries those free
-pages. It never runs inside the UI path and never writes to a live database.
+pages. Close the app first and leave it closed until this tool exits.
 
 Honest boundaries (also shown in ``--help``):
 
@@ -22,7 +22,7 @@ Honest boundaries (also shown in ``--help``):
   destroy it explicitly once the compacted database is verified.
 
 Exit codes: 0 success (including dry-run), 1 verification/refusal error,
-2 the application looks active (non-empty ``-wal``/``-shm`` sidecar).
+2 the source changed or looks active (including a non-empty SQLite sidecar).
 """
 
 import argparse
@@ -30,7 +30,10 @@ import datetime
 import os
 import shutil
 import sqlite3
+import stat
 import sys
+from contextlib import closing, contextmanager, suppress
+from itertools import zip_longest
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -43,7 +46,7 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_ACTIVE = 2
 
-_SIDECAR_SUFFIXES = ("-wal", "-shm")
+_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 _BUSY_TIMEOUT_MS = 5000
 
 _HONEST_LIMITS = (
@@ -59,18 +62,119 @@ def _eprint(*parts):
     print(*parts, file=sys.stderr)
 
 
+def _diagnostic(error):
+    # SQLite's detailed messages may include database-defined names.
+    if isinstance(error, sqlite3.Error):
+        return getattr(error, "sqlite_errorname", type(error).__name__)
+    return str(error)
+
+
+def _single_file(path, expected=None):
+    # SQLite journals are named after the path, and replacing one link would
+    # split the database into independent copies. Inspect the link itself.
+    info = os.lstat(path)
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and (expected is None or os.path.samestat(expected, info)))
+
+
 def _nonempty_sidecars(db_path_str):
-    """Return [(sidecar, size)] for -wal/-shm files with non-zero size."""
+    """Only absence is safe to ignore. An unreadable journal needs attention."""
     found = []
     for suffix in _SIDECAR_SUFFIXES:
         sidecar = db_path_str + suffix
         try:
             size = os.path.getsize(sidecar)
-        except OSError:
+        except FileNotFoundError:
             continue
         if size > 0:
             found.append((sidecar, size))
     return found
+
+
+def _windows_handle(path, access):
+    """Deny writers while allowing the final rename through this open handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    # FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING
+    handle = create(path, access, 0x1 | 0x4, None, 3, 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return kernel, handle
+
+
+def _windows_reader(path, _flags):
+    import msvcrt
+
+    kernel, handle = _windows_handle(path, 0x80000000)  # GENERIC_READ
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+
+
+def _replace_guarded(tmp_path, destination):
+    if os.name != "nt":
+        os.replace(tmp_path, destination)
+        return
+
+    # MoveFileEx (os.replace) rejects an open destination even with share-delete.
+    # FileRenameInfoEx keeps the original read guard live through publication.
+    import ctypes
+    from ctypes import wintypes
+
+    target = os.path.abspath(destination)
+    length = len(target.encode("utf-16-le"))
+
+    class RenameInfo(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD),
+            ("RootDirectory", wintypes.HANDLE),
+            ("FileNameLength", wintypes.DWORD),
+            ("FileName", wintypes.WCHAR * (length // 2 + 1)),
+        ]
+
+    # FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+    info = RenameInfo(0x1 | 0x2, None, length, target)
+    kernel, handle = _windows_handle(tmp_path, 0x10000)  # DELETE
+    try:
+        rename = kernel.SetFileInformationByHandle
+        rename.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        rename.restype = wintypes.BOOL
+        if not rename(handle, 22, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.CloseHandle(handle)
+
+
+@contextmanager
+def _guarded_source(path):
+    with open(path, "rb", opener=_windows_reader if os.name == "nt" else None) as source:
+        if os.name == "posix":
+            import fcntl
+            fcntl.lockf(source, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield source
+
+
+def _same_contents(source, backup_path):
+    # A writer can commit and close again without leaving a WAL, size change
+    # or reliable timestamp. Compare in bounded memory while denying writes.
+    block_size = 1024 * 1024
+    with open(backup_path, "rb") as backup:
+        while True:
+            block = source.read(block_size)
+            if block != backup.read(block_size):
+                return False
+            if not block:
+                return True
 
 
 def _open_ro(db_path_str):
@@ -85,19 +189,31 @@ def _open_ro(db_path_str):
 def integrity_check(db_path_str):
     """Run read-only ``PRAGMA integrity_check``; return (ok, detail)."""
     try:
-        conn = _open_ro(db_path_str)
-    except sqlite3.Error as exc:
-        return False, f"cannot open database: {exc}"
-    try:
-        rows = conn.execute("PRAGMA integrity_check").fetchall()
-    except sqlite3.Error as exc:
-        return False, f"integrity_check failed: {exc}"
-    finally:
-        conn.close()
-    texts = [str(row[0]) for row in rows]
-    if len(texts) == 1 and texts[0].lower() == "ok":
+        with closing(_open_ro(db_path_str)) as conn:
+            rows = conn.execute("PRAGMA integrity_check").fetchall()
+    except (OSError, sqlite3.Error) as exc:
+        return False, _diagnostic(exc)
+    if rows == [("ok",)]:
         return True, "ok"
-    return False, "; ".join(texts[:5])[:500]
+    return False, "SQLite reported an integrity problem"
+
+
+def _matches_history(backup_path, result_path):
+    # An empty file and a database missing rows can both pass integrity_check.
+    # Compare in ID order, keeping only one pair of records in memory.
+    try:
+        if not _single_file(backup_path) or not _single_file(result_path) or not os.path.getsize(result_path):
+            return False
+        with closing(_open_ro(backup_path)) as backup, closing(_open_ro(result_path)) as result:
+            columns = "PRAGMA table_info(clipboard_history)"
+            expected = backup.execute(columns).fetchall()
+            if not expected or result.execute(columns).fetchall() != expected:
+                return False
+            rows = "SELECT * FROM clipboard_history ORDER BY id"
+            return all(a == b for a, b in zip_longest(backup.execute(rows), result.execute(rows)))
+    except (OSError, sqlite3.Error):
+        # Never include row values or database-defined names in diagnostics.
+        return False
 
 
 def db_stats(db_path_str):
@@ -118,7 +234,7 @@ def db_stats(db_path_str):
 
 
 def _utc_stamp():
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
 def _unique_path(candidate):
@@ -175,11 +291,12 @@ def vacuum_into(src_str, dst_str):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="secure_compact",
+        allow_abbrev=False,
         description=(
             "Offline compaction for a CLOSED ClipboardHistory database: "
             "verify integrity, keep a backup, rebuild via VACUUM INTO, and "
             "atomically replace the original. Refuses to run while the app "
-            "looks active (non-empty -wal/-shm). Without --yes this is a "
+            "looks active (non-empty -wal/-shm/-journal). Without --yes this is a "
             "dry run that writes nothing."
         ),
         epilog=_HONEST_LIMITS,
@@ -229,11 +346,14 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     db_path_str = str(args.db)
 
-    if not os.path.isfile(db_path_str):
-        _eprint(f"error: database file not found: {db_path_str}")
+    try:
+        if not _single_file(db_path_str):
+            _eprint("refusing: use a regular database file without symbolic or hard links")
+            return EXIT_ERROR
+        active = _nonempty_sidecars(db_path_str)
+    except OSError as exc:
+        _eprint(f"error: cannot inspect database or sidecars: {exc}")
         return EXIT_ERROR
-
-    active = _nonempty_sidecars(db_path_str)
     if active:
         for sidecar, size in active:
             _eprint(f"refusing: sidecar {sidecar} exists ({size} bytes); "
@@ -248,9 +368,20 @@ def main(argv=None):
         return EXIT_ERROR
 
     try:
+        with closing(_open_ro(db_path_str)) as source:
+            table = source.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'clipboard_history'"
+            ).fetchone()
+            columns = source.execute("PRAGMA table_info(clipboard_history)").fetchall()
+            # Common to the original and current schemas. Do not migrate during preview.
+            required = {"content", "content_type", "timestamp", "pinned", "preview"}
+            keys = [row[1] for row in columns if row[5]]
+            if not table or keys != ["id"] or not required.issubset(row[1] for row in columns):
+                _eprint("error: expected a Clipboard History database")
+                return EXIT_ERROR
         before = db_stats(db_path_str)
     except (sqlite3.Error, OSError) as exc:
-        _eprint(f"error: cannot read source stats: {exc}")
+        _eprint(f"error: cannot read source stats: {_diagnostic(exc)}")
         return EXIT_ERROR
 
     if not args.yes:
@@ -274,78 +405,77 @@ def main(argv=None):
         return EXIT_ERROR
     parent = str(Path(db_path_str).resolve().parent)
 
+    backup_created = False
     try:
-        shutil.copyfile(db_path_str, str(backup_path))
-        _fsync_file(str(backup_path))
+        with _guarded_source(db_path_str) as source:
+            original = os.fstat(source.fileno())
+            if not _single_file(db_path_str, original) or _nonempty_sidecars(db_path_str):
+                _eprint("refusing: database changed or is active before backup")
+                return EXIT_ACTIVE
+            with backup_path.open("xb") as backup:
+                backup_created = True
+                shutil.copyfileobj(source, backup)
+                backup.flush()
+                os.fsync(backup.fileno())
     except OSError as exc:
         _eprint(f"error: backup copy failed: {exc}")
-        try:
-            os.remove(str(backup_path))
-        except OSError:
-            pass
+        if backup_created:
+            with suppress(OSError):
+                backup_path.unlink()
         return EXIT_ERROR
     print(f"backup: {backup_path}")
 
-    try:
-        vacuum_into(db_path_str, str(tmp_path))
-    except sqlite3.Error as exc:
-        _eprint(f"error: VACUUM INTO failed: {exc}")
-        try:
-            os.remove(str(tmp_path))
-        except OSError:
-            pass
-        _eprint("original left untouched")
-        _rollback_hint(db_path_str, str(backup_path))
-        return EXIT_ERROR
-
-    ok, detail = integrity_check(str(tmp_path))
+    ok, detail = integrity_check(str(backup_path))
     if not ok:
-        _eprint(f"error: compacted file integrity_check failed: {detail}")
-        try:
-            os.remove(str(tmp_path))
-        except OSError:
-            pass
-        _eprint("original left untouched")
-        _rollback_hint(db_path_str, str(backup_path))
+        _eprint(f"error: backup integrity_check failed: {detail}")
         return EXIT_ERROR
-
+    staged = False
     try:
+        # VACUUM INTO accepts an empty file. Reserve it exclusively so cleanup
+        # never deletes someone else's file after a concurrent path collision.
+        tmp_path.touch(exist_ok=False)
+        staged = True
+        vacuum_into(str(backup_path), str(tmp_path))
+        ok, detail = integrity_check(str(tmp_path))
+        if not ok:
+            _eprint(f"error: compacted file integrity_check failed: {detail}")
+            return EXIT_ERROR
         after_tmp = db_stats(str(tmp_path))
-    except (sqlite3.Error, OSError) as exc:
-        _eprint(f"error: cannot read compacted stats: {exc}")
-        try:
-            os.remove(str(tmp_path))
-        except OSError:
-            pass
+        _fsync_file(str(tmp_path))
+        if not _matches_history(backup_path, tmp_path):
+            _eprint(f"error: compacted history did not match; backup retained at {backup_path}")
+            return EXIT_ERROR
+        with _guarded_source(db_path_str) as source:
+            if (not os.path.samestat(original, os.fstat(source.fileno()))
+                    or not _same_contents(source, backup_path)
+                    or _nonempty_sidecars(db_path_str)
+                    or not _single_file(db_path_str, original)):
+                _eprint(f"aborting: source changed or is active; backup retained at {backup_path}")
+                return EXIT_ACTIVE
+            _replace_guarded(str(tmp_path), db_path_str)
+            staged = False
+    except (OSError, sqlite3.Error) as exc:
+        _eprint(f"error: compaction or guarded replace failed: {_diagnostic(exc)}")
+        _eprint(f"backup retained at {backup_path}")
         return EXIT_ERROR
+    finally:
+        if staged:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as exc:
+                _eprint(f"warning: temporary file could not be removed: {exc}")
 
     try:
-        _fsync_file(str(tmp_path))
-        # Race guard: the app may have started after our first check.
-        # Never replace the file under a live writer.
-        active = _nonempty_sidecars(db_path_str)
-        if active:
-            try:
-                os.remove(str(tmp_path))
-            except OSError:
-                pass
-            for sidecar, size in active:
-                _eprint(f"aborting: sidecar {sidecar} appeared ({size} bytes); "
-                        "close the application first")
-            _eprint(f"original left untouched; backup at {backup_path}")
-            return EXIT_ACTIVE
-        os.replace(str(tmp_path), db_path_str)
         _fsync_file(db_path_str)
         dir_synced = _fsync_dir(parent)
     except OSError as exc:
-        _eprint(f"error: atomic replace failed: {exc}")
+        _eprint(f"error: replaced database could not be flushed: {exc}")
         _eprint(f"backup retained at {backup_path}")
-        _rollback_hint(db_path_str, str(backup_path))
         return EXIT_ERROR
 
-    ok, detail = integrity_check(db_path_str)
-    if not ok:
-        _eprint(f"error: replaced database failed integrity_check: {detail}")
+    ok, _ = integrity_check(db_path_str)
+    if not ok or not _matches_history(backup_path, db_path_str):
+        _eprint("error: replaced database failed integrity or history verification")
         _eprint(f"backup retained at {backup_path}; restore it manually")
         _rollback_hint(db_path_str, str(backup_path))
         return EXIT_ERROR
@@ -353,7 +483,7 @@ def main(argv=None):
     try:
         after = db_stats(db_path_str)
     except (sqlite3.Error, OSError) as exc:
-        _eprint(f"error: cannot read replaced stats: {exc}")
+        _eprint(f"error: cannot read replaced stats: {_diagnostic(exc)}")
         _eprint(f"backup retained at {backup_path}")
         return EXIT_ERROR
 

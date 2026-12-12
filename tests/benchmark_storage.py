@@ -1,6 +1,7 @@
 """Measure storage using temporary, synthetic image-sized BLOBs only."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -10,9 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import types
 from pathlib import Path
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,13 +23,19 @@ def timed(callback):
 
 
 def baseline_database(revision):
-    source = subprocess.check_output(
-        ["git", "show", f"{revision}:app/database.py"], cwd=ROOT,
-        text=True, encoding="utf-8",
-    )
-    module = types.ModuleType("clipboard_database_baseline")
-    exec(compile(source, f"{revision}:app/database.py", "exec"), module.__dict__)
-    return module.Database
+    """Load only a trusted, reviewed local revision for the comparison."""
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
+        cwd=ROOT, text=True,
+    ).strip()
+    source = subprocess.check_output(["git", "show", f"{commit}:app/database.py"], cwd=ROOT)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "database.py"
+        path.write_bytes(source)
+        spec = importlib.util.spec_from_file_location("clipboard_database_baseline", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.Database
 
 
 def create_fixture(path, rows, image_mib, database_class):
@@ -92,12 +97,12 @@ def main():
         create_fixture(fixture, args.rows, args.image_mib, Database)
         for _ in range(args.runs):
             for name, database_class in classes.items():
-                db, elapsed = timed(lambda: database_class(str(fixture)))
+                db, elapsed = timed(lambda cls=database_class: cls(str(fixture)))
                 try:
                     samples[name]["open_ms"].append(elapsed)
                     _, elapsed = timed(db.get_history)
                     samples[name]["history_ms"].append(elapsed)
-                    result, elapsed = timed(lambda: db.conn.execute("PRAGMA integrity_check").fetchone()[0])
+                    result, elapsed = timed(lambda db=db: db.conn.execute("PRAGMA integrity_check").fetchone()[0])
                     if result != "ok":
                         raise RuntimeError("Synthetic fixture integrity check failed")
                     samples[name]["integrity_ms"].append(elapsed)

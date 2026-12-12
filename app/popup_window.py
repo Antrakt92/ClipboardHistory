@@ -1,15 +1,14 @@
-import customtkinter
 import contextlib
 import ctypes
 import ctypes.wintypes
-import io
 import logging
 import queue
 import threading
-import tkinter as tk
 import time
+import tkinter as tk
 
-from PIL import Image as PILImage, ImageTk
+import customtkinter
+from PIL import ImageTk
 
 from app.config import (
     IMAGE_PREVIEW_DELAY,
@@ -20,9 +19,23 @@ from app.config import (
     POPUP_WIDTH,
 )
 from app.runtime_status import format_popup_status
+from app.stored_image import load_stored_png
 
 user32 = ctypes.windll.user32
 log = logging.getLogger(__name__)
+# Widgets can be torn down while delayed callbacks are still being dispatched.
+_WIDGET_ERRORS = (tk.TclError, RuntimeError, ValueError, AttributeError, KeyError)
+
+
+def _read_popup_image(db, entry_id, size):
+    """A missing or unreadable image must never stall the search worker."""
+    # Decoder errors can contain private input and vary by image plug-in.
+    with contextlib.suppress(Exception):
+        data = db.get_image_data(entry_id)
+        return load_stored_png(data, size) if data else None
+    log.debug("Skipping unavailable image")
+    return None
+
 
 # Fix ctypes prototypes for by-value struct and correct return types
 user32.MonitorFromPoint.argtypes = [ctypes.wintypes.POINT, ctypes.wintypes.DWORD]
@@ -197,10 +210,8 @@ def _format_text_preview(entry):
 
 def _set_bg_recursive(widget, bg):
     """Set background color on widget and all descendants."""
-    try:
+    with contextlib.suppress(*_WIDGET_ERRORS):
         widget.configure(bg=bg)
-    except Exception:
-        pass
     for child in widget.winfo_children():
         _set_bg_recursive(child, bg)
 
@@ -299,10 +310,8 @@ class PopupWindow(customtkinter.CTkToplevel):
 
         # Reset search
         self._last_search_text = ""
-        try:
+        with contextlib.suppress(*_WIDGET_ERRORS):
             self.search_entry.delete(0, "end")
-        except Exception:
-            pass
 
         self._reset_clear_confirm(force=True)
 
@@ -312,10 +321,8 @@ class PopupWindow(customtkinter.CTkToplevel):
         self._request_search(None, reset=True)
 
         # Reset scroll to top
-        try:
+        with contextlib.suppress(*_WIDGET_ERRORS):
             self._canvas.yview_moveto(0)
-        except Exception:
-            pass
 
         # Show and focus
         self.deiconify()
@@ -365,26 +372,20 @@ class PopupWindow(customtkinter.CTkToplevel):
         # Cancel pending timers
         self._hide_image_preview()
         if self._focus_check_id:
-            try:
+            with contextlib.suppress(*_WIDGET_ERRORS):
                 self.after_cancel(self._focus_check_id)
-            except Exception:
-                pass
             self._focus_check_id = None
         if self._search_after_id:
-            try:
+            with contextlib.suppress(*_WIDGET_ERRORS):
                 self.after_cancel(self._search_after_id)
-            except Exception:
-                pass
             self._search_after_id = None
         self._search_generation += 1
         self._search_pending = False
         with self._search_lock:
             self._search_job = None
         if self._search_poll_after_id is not None:
-            try:
+            with contextlib.suppress(*_WIDGET_ERRORS):
                 self.after_cancel(self._search_poll_after_id)
-            except Exception:
-                pass
             self._search_poll_after_id = None
         self._reset_clear_confirm(force=True)
 
@@ -401,11 +402,9 @@ class PopupWindow(customtkinter.CTkToplevel):
     def _focus_window(self):
         if not self._visible:
             return
-        try:
+        with contextlib.suppress(*_WIDGET_ERRORS):
             self.focus_force()
             self.search_entry.focus_set()
-        except Exception:
-            pass
 
     def focus(self):
         if not self._visible:
@@ -581,7 +580,7 @@ class PopupWindow(customtkinter.CTkToplevel):
         if preserve_scroll:
             try:
                 scroll_position = self._canvas.yview()[0]
-            except Exception:
+            except _WIDGET_ERRORS:
                 scroll_position = None
 
         if reset:
@@ -643,26 +642,20 @@ class PopupWindow(customtkinter.CTkToplevel):
 
         self._update_history_footer(len(entries))
         if scroll_position is not None:
-            try:
+            with contextlib.suppress(*_WIDGET_ERRORS):
                 self._canvas.update_idletasks()
                 self._canvas.yview_moveto(scroll_position)
-            except Exception:
-                pass
 
     def _update_history_footer(self, loaded):
         self.count_label.configure(text=_format_history_count(loaded, self._total_items))
         if _should_show_load_more(loaded, self._total_items):
-            try:
+            with contextlib.suppress(*_WIDGET_ERRORS):
                 self._load_more_btn.configure(state="normal")
                 if not self._load_more_btn.winfo_manager():
                     self._load_more_btn.pack(side="right", padx=(0, 6))
-            except Exception:
-                pass
         else:
-            try:
+            with contextlib.suppress(*_WIDGET_ERRORS):
                 self._load_more_btn.pack_forget()
-            except Exception:
-                pass
 
     def _load_more_items(self):
         if not self._visible:
@@ -693,8 +686,14 @@ class PopupWindow(customtkinter.CTkToplevel):
             row.pack(fill="x", padx=10, pady=5)
             clickable.append(row)
 
-            thumb = self._create_thumbnail(row, entry["id"], normal_bg, old_thumb_cache,
-                                               decoded_thumbs.get(entry["id"]) if decoded_thumbs else None)
+            # A missing worker result means the image was unavailable or rejected.
+            # Do not retry the same decode on the Tk thread.
+            thumb = None
+            if decoded_thumbs is None or entry["id"] in decoded_thumbs:
+                thumb = self._create_thumbnail(
+                    row, entry["id"], normal_bg, old_thumb_cache,
+                    decoded_thumbs[entry["id"]] if decoded_thumbs is not None else None,
+                )
             if thumb:
                 thumb.pack(side="left", padx=(0, 8))
                 clickable.append(thumb)
@@ -777,24 +776,21 @@ class PopupWindow(customtkinter.CTkToplevel):
             self._hovered_index = index
             if index != self._selected_index:
                 _set_bg_recursive(frame, hover_bg)
-            if is_image:
-                if self._preview_entry_id != entry["id"]:
-                    self._hide_image_preview()
-                    self._preview_after_id = self.after(
-                        IMAGE_PREVIEW_DELAY,
-                        lambda: self._show_image_preview(entry["id"], frame)
-                    )
+            if is_image and self._preview_entry_id != entry["id"]:
+                self._hide_image_preview()
+                self._preview_after_id = self.after(
+                    IMAGE_PREVIEW_DELAY,
+                    lambda: self._show_image_preview(entry["id"], frame)
+                )
 
         def on_leave(_e):
             # Check if cursor is still inside the frame
-            try:
+            with contextlib.suppress(*_WIDGET_ERRORS):
                 w = self.winfo_containing(_e.x_root, _e.y_root)
                 while w is not None:
                     if w is frame:
                         return
                     w = w.master
-            except Exception:
-                pass
             self._hovered_index = -1
             if index != self._selected_index:
                 _set_bg_recursive(frame, normal_bg)
@@ -816,23 +812,17 @@ class PopupWindow(customtkinter.CTkToplevel):
     def _create_thumbnail(self, parent, entry_id, bg_color, old_cache=None, decoded=None):
         try:
             if old_cache and entry_id in old_cache:
+                if decoded is not None:
+                    decoded.close()
                 tk_img = old_cache[entry_id]
                 label = tk.Label(parent, image=tk_img, bg=bg_color, borderwidth=0)
                 self._thumb_cache[entry_id] = tk_img
                 return label
 
             if decoded is None:
-                image_data = self.db.get_image_data(entry_id)
-                if not image_data:
+                img = _read_popup_image(self.db, entry_id, IMAGE_THUMB_SIZE)
+                if img is None:
                     return None
-
-                img = PILImage.open(io.BytesIO(image_data))
-                try:
-                    img.thumbnail(IMAGE_THUMB_SIZE, PILImage.Resampling.LANCZOS)
-                    img.load()
-                except Exception:
-                    img.close()
-                    raise
             else:
                 img = decoded
             try:
@@ -843,7 +833,7 @@ class PopupWindow(customtkinter.CTkToplevel):
             label = tk.Label(parent, image=tk_img, bg=bg_color, borderwidth=0)
             self._thumb_cache[entry_id] = tk_img
             return label
-        except Exception:
+        except (*_WIDGET_ERRORS, TypeError, OSError, MemoryError):
             return None
 
     def _show_image_preview(self, entry_id, widget):
@@ -865,25 +855,8 @@ class PopupWindow(customtkinter.CTkToplevel):
             self._preview_entry_id = None
 
     def _load_image_preview(self, entry_id, widget, seq):
-        try:
-            image_data = self.db.get_image_data(entry_id)
-        except Exception:
-            log.exception("Image preview lookup failed")
-            return
-        if not image_data:
-            return
-        try:
-                img = PILImage.open(io.BytesIO(image_data))
-                decoded = False
-                try:
-                    img.thumbnail(IMAGE_THUMB_SIZE, PILImage.Resampling.LANCZOS)
-                    img.load()
-                    decoded = True
-                finally:
-                    if not decoded:
-                        img.close()
-        except Exception:
-            log.exception("Image preview decode failed")
+        img = _read_popup_image(self.db, entry_id, IMAGE_PREVIEW_SIZE)
+        if img is None:
             return
         self._preview_results.put((seq, entry_id, widget, img))
         try:
@@ -946,7 +919,7 @@ class PopupWindow(customtkinter.CTkToplevel):
 
             try:
                 wy = widget.winfo_rooty()
-            except Exception:
+            except _WIDGET_ERRORS:
                 wy = self.winfo_y()
             px, py = _calculate_preview_position(
                 popup_x,
@@ -958,7 +931,7 @@ class PopupWindow(customtkinter.CTkToplevel):
             )
 
             preview_win.geometry(f"+{px}+{py}")
-        except Exception:
+        except _WIDGET_ERRORS:
             self._hide_image_preview()
 
     def _hide_image_preview(self):
@@ -968,16 +941,12 @@ class PopupWindow(customtkinter.CTkToplevel):
             with contextlib.suppress(Exception):
                 img.close()
         if self._preview_after_id:
-            try:
+            with contextlib.suppress(*_WIDGET_ERRORS):
                 self.after_cancel(self._preview_after_id)
-            except Exception:
-                pass
             self._preview_after_id = None
         if self._preview_window:
-            try:
+            with contextlib.suppress(*_WIDGET_ERRORS):
                 self._preview_window.destroy()
-            except Exception:
-                pass
             self._preview_window = None
         self._preview_photo = None
         self._preview_entry_id = None
@@ -991,7 +960,7 @@ class PopupWindow(customtkinter.CTkToplevel):
             return
         try:
             current = self.search_entry.get()
-        except Exception:
+        except _WIDGET_ERRORS:
             return
         if current == self._last_search_text:
             return
@@ -1008,7 +977,7 @@ class PopupWindow(customtkinter.CTkToplevel):
             return
         try:
             query = self.search_entry.get().strip() or None
-        except Exception:
+        except _WIDGET_ERRORS:
             return
         self._request_search(query, reset=True)
 
@@ -1074,23 +1043,9 @@ class PopupWindow(customtkinter.CTkToplevel):
         for entry in entries:
             if entry.get("content_type") != "image":
                 continue
-            try:
-                image_data = self.db.get_image_data(entry["id"])
-                if not image_data:
-                    continue
-                img = PILImage.open(io.BytesIO(image_data))
-                decoded = False
-                try:
-                    img.thumbnail(IMAGE_THUMB_SIZE, PILImage.Resampling.LANCZOS)
-                    img.load()
-                    decoded = True
-                finally:
-                    if not decoded:
-                        img.close()
-                thumbs[entry["id"]] = img
-            except Exception:
-                log.debug("Page thumbnail decode failed for entry %s", entry.get("id"),
-                          exc_info=True)
+            thumb = _read_popup_image(self.db, entry["id"], IMAGE_THUMB_SIZE)
+            if thumb is not None:
+                thumbs[entry["id"]] = thumb
         return thumbs
 
     def _poll_search_results(self):
@@ -1162,7 +1117,7 @@ class PopupWindow(customtkinter.CTkToplevel):
         _set_bg_recursive(self._item_frames[self._selected_index], SURFACE_SELECTED)
 
         # Scroll selected item into view
-        try:
+        with contextlib.suppress(*_WIDGET_ERRORS):
             frame = self._item_frames[self._selected_index]
             self._canvas.update_idletasks()
             bbox = self._canvas.bbox("all")
@@ -1180,8 +1135,6 @@ class PopupWindow(customtkinter.CTkToplevel):
                 self._canvas.yview_moveto(fy / total_height)
             elif fy + fh > visible_bottom:
                 self._canvas.yview_moveto((fy + fh - canvas_h) / total_height)
-        except Exception:
-            pass
 
     # ------------------------------------------------------------------
     # Actions
@@ -1266,8 +1219,9 @@ class PopupWindow(customtkinter.CTkToplevel):
             if not clipboard_set:
                 message = "Could not copy to clipboard"
             elif reason == "clipboard_changed":
-                # Proven by the worker: our item is no longer on the clipboard.
                 message = "Clipboard changed during paste; automatic paste cancelled"
+            elif reason == "clipboard_verification_failed":
+                message = "Automatic paste cancelled because the clipboard could not be verified"
             else:
                 message = "Copied to clipboard; automatic paste cancelled"
             self.on_notice(message)
@@ -1338,10 +1292,8 @@ class PopupWindow(customtkinter.CTkToplevel):
         label = "Clearing…" if action == CLEAR_UNPINNED_ACTION else "Deleting…"
         button = self._clear_unpinned_btn if action == CLEAR_UNPINNED_ACTION else self._delete_all_btn
         if button:
-            try:
+            with contextlib.suppress(*_WIDGET_ERRORS):
                 button.configure(text=label, text_color=TEXT_SECONDARY)
-            except Exception:
-                pass
 
     def _run_clear_worker(self, action):
         try:
@@ -1356,14 +1308,20 @@ class PopupWindow(customtkinter.CTkToplevel):
             log.exception("Failed to signal clear completion")
 
     def _on_clear_done(self, _event=None):
-        while True:
-            try:
-                self._clear_results.get_nowait()
-            except queue.Empty:
-                break
+        try:
+            self._clear_results.get_nowait()
+        except queue.Empty:
+            # Inline fallback may have handled this event already.
+            return
         self._clear_pending = False
         self._reset_clear_confirm(force=True)
-        self._request_search(self._current_search_query)
+        if not self._visible:
+            return
+        if self._search_after_id is not None:
+            self.after_cancel(self._search_after_id)
+            self._search_after_id = None
+        query = self.search_entry.get().strip() or None
+        self._request_search(query, reset=query != self._current_search_query)
 
     def _run_clear_action(self, action):
         if action == CLEAR_UNPINNED_ACTION:
@@ -1376,10 +1334,8 @@ class PopupWindow(customtkinter.CTkToplevel):
     def _cancel_clear_reset_timer(self):
         if not self._clear_reset_after_id:
             return
-        try:
+        with contextlib.suppress(*_WIDGET_ERRORS):
             self.after_cancel(self._clear_reset_after_id)
-        except Exception:
-            pass
         self._clear_reset_after_id = None
 
     def _reset_clear_confirm(self, force=False):
@@ -1400,17 +1356,13 @@ class PopupWindow(customtkinter.CTkToplevel):
             states[DELETE_ALL_ACTION] = ("Delete all?", DANGER)
 
         if self._clear_unpinned_btn:
-            try:
+            with contextlib.suppress(*_WIDGET_ERRORS):
                 text, color = states[CLEAR_UNPINNED_ACTION]
                 self._clear_unpinned_btn.configure(text=text, text_color=color)
-            except Exception:
-                pass
         if self._delete_all_btn:
-            try:
+            with contextlib.suppress(*_WIDGET_ERRORS):
                 text, color = states[DELETE_ALL_ACTION]
                 self._delete_all_btn.configure(text=text, text_color=color)
-            except Exception:
-                pass
 
     # ------------------------------------------------------------------
     # Focus management
@@ -1435,7 +1387,7 @@ class PopupWindow(customtkinter.CTkToplevel):
         """Get native window handle for a Tk widget, or 0 on failure."""
         try:
             return widget.winfo_id()
-        except Exception:
+        except _WIDGET_ERRORS:
             return 0
 
     def _check_focus(self, attempt):
@@ -1447,12 +1399,10 @@ class PopupWindow(customtkinter.CTkToplevel):
             if focused is not None:
                 return
             if self._preview_window is not None:
-                try:
+                with contextlib.suppress(*_WIDGET_ERRORS):
                     preview_focused = self._preview_window.focus_get()
                     if preview_focused is not None:
                         return
-                except Exception:
-                    pass
             foreground = user32.GetForegroundWindow()
             own_hwnd = self._get_tk_hwnd(self)
             if own_hwnd and foreground == own_hwnd:
@@ -1469,7 +1419,7 @@ class PopupWindow(customtkinter.CTkToplevel):
                     self._focus_check_id = None
                 return
             self.close()
-        except Exception:
+        except _WIDGET_ERRORS:
             self.close()
 
     # ------------------------------------------------------------------

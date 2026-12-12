@@ -7,7 +7,7 @@ from unittest import mock
 
 from PIL import Image
 
-import app.clipboard_monitor as clipboard_monitor
+from app import clipboard_monitor
 from app.clipboard_monitor import (
     CLIPBOARD_READ_BUSY,
     CLIPBOARD_READ_ERROR,
@@ -16,7 +16,6 @@ from app.clipboard_monitor import (
     ClipboardMonitor,
 )
 from app.config import MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_RAW_IMAGE_BYTES
-
 
 OLD_RAW_IMAGE_BYTES = 5 * 1024 * 1024
 
@@ -79,7 +78,6 @@ class ClipboardMonitorImageTests(unittest.TestCase):
         close_handle.assert_called_once_with(456)
 
     def test_process_exclusion_skips_content_before_read_and_unknown_owner_fails_closed(self):
-        text_format = clipboard_monitor.win32clipboard.CF_UNICODETEXT
         for owner_name in ("privateapp.exe", None):
             with self.subTest(owner_name=owner_name):
                 callback = mock.Mock()
@@ -118,8 +116,8 @@ class ClipboardMonitorImageTests(unittest.TestCase):
                 monitor = ClipboardMonitor(callback)
                 with mock.patch.object(clipboard_monitor.win32clipboard, "OpenClipboard"), \
                     mock.patch.object(clipboard_monitor.win32clipboard, "CloseClipboard") as close, \
-                    mock.patch.object(clipboard_monitor.win32clipboard, "IsClipboardFormatAvailable", side_effect=lambda fmt: fmt in (marker, text_format)), \
-                    mock.patch.object(clipboard_monitor.win32clipboard, "GetClipboardData", side_effect=lambda fmt: payload if fmt == marker else "synthetic opt-out text") as get_data:
+                    mock.patch.object(clipboard_monitor.win32clipboard, "IsClipboardFormatAvailable", side_effect=lambda fmt, formats=(marker, text_format): fmt in formats), \
+                    mock.patch.object(clipboard_monitor.win32clipboard, "GetClipboardData", side_effect=lambda fmt, payload=payload, marker=marker: payload if fmt == marker else "synthetic opt-out text") as get_data:
                     monitor._read_clipboard_once()
                 callback.assert_not_called()
                 self.assertNotIn(mock.call(text_format), get_data.call_args_list)
@@ -137,8 +135,8 @@ class ClipboardMonitorImageTests(unittest.TestCase):
                 monitor = ClipboardMonitor(callback)
                 with mock.patch.object(clipboard_monitor.win32clipboard, "OpenClipboard"), \
                     mock.patch.object(clipboard_monitor.win32clipboard, "CloseClipboard"), \
-                    mock.patch.object(clipboard_monitor.win32clipboard, "IsClipboardFormatAvailable", side_effect=lambda fmt: fmt in (marker, text_format)), \
-                    mock.patch.object(clipboard_monitor.win32clipboard, "GetClipboardData", side_effect=lambda fmt: payload if fmt == marker else "synthetic history text"):
+                    mock.patch.object(clipboard_monitor.win32clipboard, "IsClipboardFormatAvailable", side_effect=lambda fmt, formats=(marker, text_format): fmt in formats), \
+                    mock.patch.object(clipboard_monitor.win32clipboard, "GetClipboardData", side_effect=lambda fmt, payload=payload, marker=marker: payload if fmt == marker else "synthetic history text"):
                     monitor._read_clipboard_once()
                 callback.assert_called_once_with("synthetic history text", "text")
 

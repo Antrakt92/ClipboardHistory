@@ -117,7 +117,7 @@ class PasteEngineTests(unittest.TestCase):
         for key in (0x10, 0x11, 0x12, 0x5B, 0x5C):
             with self.subTest(key=key):
                 fake_user32 = FakeUser32(send_count=4)
-                fake_user32.GetAsyncKeyState = lambda vk: 0x8000 if vk == key else 0
+                fake_user32.GetAsyncKeyState = lambda vk, held=key: 0x8000 if vk == held else 0
                 with mock.patch.object(paste_engine, "user32", fake_user32), \
                     mock.patch.object(paste_engine.time, "sleep"), \
                     mock.patch.object(paste_engine.time, "monotonic", side_effect=[0, 1]):
@@ -173,7 +173,9 @@ class PasteEngineTests(unittest.TestCase):
                 state["sequence"] += 1
                 state["closed"] = True
 
-        with mock.patch.object(paste_engine, "_open_clipboard_retry", return_value=True), \
+        with mock.patch("app.config.MAX_IMAGE_BYTES", len(png)), \
+            mock.patch("app.config.MAX_IMAGE_PIXELS", 16), \
+            mock.patch.object(paste_engine, "_open_clipboard_retry", return_value=True), \
             mock.patch.object(paste_engine.win32clipboard, "EmptyClipboard"), \
             mock.patch.object(paste_engine.win32clipboard, "SetClipboardData", side_effect=set_data), \
             mock.patch.object(paste_engine.win32clipboard, "CloseClipboard", side_effect=close_clipboard), \
@@ -230,7 +232,8 @@ class PasteEngineTests(unittest.TestCase):
 
                 self.assertTrue(result.clipboard_set)
                 self.assertFalse(result.started)
-                self.assertEqual("clipboard_verification_failed", result.reason)
+                expected = "clipboard_changed" if cleared else "clipboard_verification_failed"
+                self.assertEqual(expected, result.reason)
                 self.assertEqual(1, monitor.set_calls)
                 self.assertEqual(cleared, monitor.clear_calls)
                 self.assertEqual([], threads.created)
@@ -277,6 +280,55 @@ class PasteEngineTests(unittest.TestCase):
         self.assertEqual(0, completion.send_input_count)
         self.assertEqual(0, fake_user32.send_calls)
         self.assertEqual("clipboard_changed", completion.reason)
+
+    def test_clipboard_change_takes_priority_over_simultaneous_cancellation(self):
+        for conflict in ("invalid_target", "focus_denied", "modifiers_held", "late_focus", "late_modifier"):
+            with self.subTest(conflict=conflict):
+                user = FakeUser32(send_count=4, is_window=conflict != "invalid_target",
+                                  set_foreground=conflict != "focus_denied")
+                samples = [77, 78] if conflict.startswith("late_") else [78]
+                user.GetClipboardSequenceNumber = mock.Mock(side_effect=samples)
+                if conflict == "late_focus":
+                    user.GetForegroundWindow = mock.Mock(side_effect=[100, 200])
+                if conflict == "late_modifier":
+                    user.GetAsyncKeyState = mock.Mock(return_value=0x8000)
+                engine = PasteEngine()
+                with mock.patch.object(paste_engine, "user32", user), \
+                    mock.patch.object(paste_engine, "kernel32", FakeKernel32()), \
+                    mock.patch.object(paste_engine.time, "sleep"), \
+                    mock.patch.object(engine, "_wait_for_modifier_release", return_value=conflict != "modifiers_held"):
+                    completion = engine._focus_and_press(100, expected_sequence=77)
+                self.assertFalse(completion.success)
+                self.assertEqual(0, user.send_calls)
+                self.assertEqual("clipboard_changed", completion.reason)
+                self.assertEqual(conflict != "invalid_target", completion.target_valid)
+
+    def test_zero_sequence_cancels_without_claiming_clipboard_changed(self):
+        for samples in ([0], [77, 0]):
+            with self.subTest(samples=samples):
+                user = FakeUser32(send_count=4)
+                user.GetClipboardSequenceNumber = mock.Mock(side_effect=samples)
+                with mock.patch.object(paste_engine, "user32", user), \
+                    mock.patch.object(paste_engine.time, "sleep"):
+                    completion = PasteEngine()._focus_and_press(100, expected_sequence=77)
+                self.assertFalse(completion.success)
+                self.assertEqual(0, user.send_calls)
+                self.assertEqual("clipboard_verification_failed", completion.reason)
+
+    def test_zero_write_sequence_never_starts_a_worker_or_confirms_ownership(self):
+        threads = SyncThreadFactory()
+        monitor = FakeMonitor()
+        engine = PasteEngine(thread_factory=threads)
+        with mock.patch.object(engine, "_set_clipboard_text", return_value=paste_engine.ClipboardWriteResult(True, 0)), \
+            mock.patch.object(engine, "_focus_and_press") as press:
+            result = engine.paste("synthetic text", monitor=monitor)
+        self.assertTrue(result.clipboard_set)
+        self.assertFalse(result.started)
+        self.assertEqual("clipboard_verification_failed", result.reason)
+        self.assertEqual([], threads.created)
+        self.assertEqual([], monitor.own_sequences)
+        self.assertEqual(0, monitor.clear_calls)
+        press.assert_not_called()
 
     def test_clipboard_write_failure_clears_ignore_and_does_not_start_worker(self):
         threads = SyncThreadFactory()
@@ -438,6 +490,34 @@ class PasteEngineTests(unittest.TestCase):
         self.assertEqual(0, fake_user32.send_calls)
         self.assertEqual("modifiers_held", completion.reason)
 
+    def test_non_png_is_rejected_before_clipboard_open(self):
+        with io.BytesIO() as buf, Image.new("RGB", (4, 4)) as image:
+            image.save(buf, format="BMP")
+            with mock.patch.object(paste_engine, "_open_clipboard_retry", return_value=False) as retry:
+                result = PasteEngine()._set_clipboard_image(buf.getvalue())
+        self.assertFalse(result.clipboard_set)
+        retry.assert_not_called()
+
+    def test_decoder_fault_leaves_clipboard_alone_and_keeps_exception_text_private(self):
+        with mock.patch.object(paste_engine, "load_stored_png", side_effect=RuntimeError("synthetic-private")), \
+            mock.patch.object(paste_engine, "_open_clipboard_retry", return_value=False) as retry, \
+            self.assertLogs("app.paste_engine", level="DEBUG") as logs:
+            result = PasteEngine()._set_clipboard_image(b"fixture")
+        self.assertFalse(result.clipboard_set)
+        retry.assert_not_called()
+        self.assertNotIn("synthetic-private", "\n".join(logs.output))
+
+    def test_png_over_pixel_limit_is_rejected_before_decode(self):
+        with io.BytesIO() as buf, Image.new("RGB", (4, 4)) as image:
+            image.save(buf, format="PNG")
+            with mock.patch("app.config.MAX_IMAGE_PIXELS", 15), \
+                mock.patch("PIL.PngImagePlugin.PngImageFile.load") as decode, \
+                mock.patch.object(paste_engine, "_open_clipboard_retry", return_value=False) as retry:
+                result = PasteEngine()._set_clipboard_image(buf.getvalue())
+        self.assertFalse(result.clipboard_set)
+        decode.assert_not_called()
+        retry.assert_not_called()
+
     def test_oversize_image_rejected_before_clipboard_open(self):
         # T3 (P2-5): oversized PNG input must be rejected before any
         # clipboard or decode work. Uses a synthetic padded PNG only.
@@ -450,7 +530,8 @@ class PasteEngineTests(unittest.TestCase):
         image.close()
         png_bytes = small + b"\x00" * (MAX_IMAGE_BYTES + 1 - len(small))
         self.assertEqual(MAX_IMAGE_BYTES + 1, len(png_bytes))
-        with mock.patch.object(paste_engine, "_open_clipboard_retry") as retry, \
+        with mock.patch.object(Image, "open") as decode, \
+            mock.patch.object(paste_engine, "_open_clipboard_retry", return_value=False) as retry, \
             mock.patch.object(paste_engine.win32clipboard, "EmptyClipboard") as empty, \
             mock.patch.object(paste_engine.win32clipboard, "SetClipboardData"), \
             mock.patch.object(paste_engine.win32clipboard, "CloseClipboard"), \
@@ -458,6 +539,7 @@ class PasteEngineTests(unittest.TestCase):
             result = PasteEngine()._set_clipboard_image(png_bytes)
 
         self.assertFalse(result.clipboard_set)
+        decode.assert_not_called()
         retry.assert_not_called()
         empty.assert_not_called()
 

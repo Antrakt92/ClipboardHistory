@@ -1,5 +1,5 @@
-import unittest
 import threading
+import unittest
 from unittest import mock
 
 import customtkinter

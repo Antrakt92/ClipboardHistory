@@ -1,23 +1,23 @@
-import unittest
 import io
 import queue
 import threading
+import unittest
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest import mock
 
 from app.paste_engine import PasteCompletion, PasteStartResult
-from app.runtime_status import RuntimeIssue
 from app.popup_window import (
     CLEAR_UNPINNED_ACTION,
     CLEAR_UNPINNED_LABEL,
+    DANGER,
     DELETE_ALL_ACTION,
     DELETE_ALL_LABEL,
-    DANGER,
     HISTORY_PAGE_SIZE,
     PREVIEW_GAP,
     PREVIEW_MARGIN,
-    PopupWindow,
     TEXT_SECONDARY,
+    PopupWindow,
     _calculate_preview_position,
     _clamp_history_limit,
     _format_history_count,
@@ -25,6 +25,7 @@ from app.popup_window import (
     _format_text_preview,
     _should_show_load_more,
 )
+from app.runtime_status import RuntimeIssue
 
 
 class PopupPreviewPositionTests(unittest.TestCase):
@@ -366,6 +367,9 @@ class FakeClearPopup:
         self.after_cancelled = []
         self.load_calls = []
         self._current_search_query = None
+        self.search_entry = mock.Mock()
+        self.search_entry.get.return_value = ""
+        self._search_after_id = None
         self._work_thread_factory = ImmediateClearThread
         self.generated_events = []
 
@@ -422,7 +426,7 @@ class ImmediateClearThread:
 class DeferredClearThread:
     """Records the clear worker without running it (pending stays True)."""
 
-    instances = []
+    instances: ClassVar[list] = []
 
     def __init__(self, target, args=(), daemon=None):
         self._target = target
@@ -435,6 +439,37 @@ class DeferredClearThread:
 
 
 class PopupClearActionTests(unittest.TestCase):
+    def test_clear_completion_refreshes_the_new_query_or_skips_hidden_popup(self):
+        for visible in (True, False):
+            with self.subTest(visible=visible):
+                DeferredClearThread.instances.clear()
+                popup = FakeClearPopup()
+                popup._work_thread_factory = DeferredClearThread
+                popup._current_search_query = "old"
+                PopupWindow._confirm_clear_action(popup, CLEAR_UNPINNED_ACTION)
+                PopupWindow._confirm_clear_action(popup, CLEAR_UNPINNED_ACTION)
+                popup._visible = visible
+                popup.search_entry.get.return_value = " new "
+                if visible:
+                    popup._search_after_id = "debounced-search"
+                worker = DeferredClearThread.instances[0]
+                worker._target(*worker._args)
+                self.assertFalse(popup._clear_pending)
+                self.assertEqual([("new", True)] if visible else [], popup.load_calls)
+                if visible:
+                    self.assertIn("debounced-search", popup.after_cancelled)
+                else:
+                    popup.search_entry.get.assert_not_called()
+
+    def test_inline_clear_fallback_reloads_only_once(self):
+        popup = FakeClearPopup()
+        popup._work_thread_factory = mock.Mock(side_effect=RuntimeError("no worker"))
+        with self.assertLogs("app.popup_window", level="ERROR"):
+            PopupWindow._confirm_clear_action(popup, DELETE_ALL_ACTION)
+            PopupWindow._confirm_clear_action(popup, DELETE_ALL_ACTION)
+        self.assertEqual(1, popup.db.clear_all_calls)
+        self.assertEqual([(None, False)], popup.load_calls)
+
     def test_clear_confirmation_tracks_only_one_pending_action(self):
         popup = FakeClearPopup()
 
@@ -555,10 +590,12 @@ class PopupPasteActionTests(unittest.TestCase):
     def test_cancel_notice_names_clipboard_change(self):
         popup = FakePopup(FakePasteEngine())
         popup._notify_paste_result(True, "clipboard_changed")
+        popup._notify_paste_result(True, "clipboard_verification_failed")
         popup._notify_paste_result(True, "modifiers_held")
         popup._notify_paste_result(False, "clipboard_changed")
         self.assertEqual(
             ["Clipboard changed during paste; automatic paste cancelled",
+             "Automatic paste cancelled because the clipboard could not be verified",
              "Copied to clipboard; automatic paste cancelled",
              "Could not copy to clipboard"],
             popup.notices,
@@ -717,10 +754,28 @@ class PopupSearchSafetyTests(unittest.TestCase):
                 popup.db.get_history.assert_not_called()
                 self.assertEqual(HISTORY_PAGE_SIZE, popup._loaded_limit)
 
+    def test_failed_thumbnail_does_not_block_page_or_next_search(self):
+        popup, workers = self.make_async_popup()
+        popup.db.search_history_page.side_effect = [
+            ([{"id": 1, "content_type": "image"}], 1),
+            ([{"id": 2, "content_type": "text"}], 1),
+        ]
+        popup.db.get_image_data.return_value = b"fixture"
+        with mock.patch("app.popup_window.load_stored_png", side_effect=MemoryError):
+            for query in ("first", "next"):
+                popup._request_search(query, reset=True)
+                workers[-1].target()
+                popup._poll_search_results()
+                self.assertFalse(popup._search_worker_running)
+                self.assertFalse(popup._search_pending)
+                self.assertEqual({}, popup._load_items.call_args.kwargs["thumbs"])
+        self.assertEqual(2, popup._load_items.call_count)
+        self.assertEqual(2, len(workers))
+
     def test_search_worker_decodes_page_thumbnails_off_ui_thread(self):
         from PIL import Image as TestPILImage
         buf = io.BytesIO()
-        TestPILImage.new("RGB", (64, 64), (0, 0, 255)).save(buf, format="PNG")
+        TestPILImage.new("RGB", (600, 300), (0, 0, 255)).save(buf, format="PNG")
         popup, workers = self.make_async_popup()
         entries = [{"id": 1, "content_type": "image"}, {"id": 2, "content_type": "text"}]
         popup.db.search_history_page.side_effect = lambda limit, search_query: (entries, 2)
@@ -730,8 +785,8 @@ class PopupSearchSafetyTests(unittest.TestCase):
         popup._poll_search_results()
         thumbs = popup._load_items.call_args.kwargs["thumbs"]
         self.assertEqual({1}, set(thumbs))
-        self.assertLessEqual(thumbs[1].size[0], 64)
-        self.assertLessEqual(thumbs[1].size[1], 64)
+        self.addCleanup(thumbs[1].close)
+        self.assertEqual((64, 32), thumbs[1].size)
         popup.db.get_image_data.assert_called_once_with(1)
 
     def make_popup(self, query="", loaded_query=None):
@@ -900,7 +955,7 @@ class PopupPerfRobustnessTests(unittest.TestCase):
     def test_preview_worker_hands_render_to_ui_thread(self):
         from PIL import Image as TestPILImage
         buf = io.BytesIO()
-        TestPILImage.new("RGB", (4, 4), (255, 0, 0)).save(buf, format="PNG")
+        TestPILImage.new("RGB", (600, 300), (255, 0, 0)).save(buf, format="PNG")
         popup = object.__new__(PopupWindow)
         popup._visible = True
         popup._preview_seq = 3
@@ -915,7 +970,32 @@ class PopupPerfRobustnessTests(unittest.TestCase):
         popup._on_preview_ready()
         rendered = popup._render_image_preview.call_args
         self.assertEqual(7, rendered.args[0])
-        self.assertIsNotNone(rendered.args[2])
+        self.addCleanup(rendered.args[2].close)
+        self.assertEqual((300, 150), rendered.args[2].size)
+
+    def test_invalid_images_do_not_reach_hover_or_thumbnail_rendering(self):
+        from PIL import Image
+        popup = object.__new__(PopupWindow)
+        popup.db = mock.Mock()
+        popup.event_generate = mock.Mock()
+        popup._preview_results = queue.Queue()
+        popup._thumb_cache = {}
+        for fmt, byte_limit, pixel_limit in (("BMP", 1000, 16), ("PNG", 1, 16), ("PNG", 1000, 15)):
+            with self.subTest(fmt=fmt, byte_limit=byte_limit, pixel_limit=pixel_limit):
+                with io.BytesIO() as buf, Image.new("RGB", (4, 4)) as image:
+                    image.save(buf, format=fmt)
+                    popup.db.get_image_data.return_value = buf.getvalue()
+                with mock.patch("app.config.MAX_IMAGE_BYTES", byte_limit), \
+                    mock.patch("app.config.MAX_IMAGE_PIXELS", pixel_limit), \
+                    mock.patch("app.popup_window.ImageTk.PhotoImage") as photo, \
+                    mock.patch("app.popup_window.tk.Label"):
+                    thumbs = popup._decode_page_thumbnails(([{"id": 7, "content_type": "image"}], 1))
+                    popup._load_image_preview(7, mock.Mock(), 1)
+                    popup._create_thumbnail(mock.Mock(), 7, "#000")
+                self.assertFalse(thumbs)
+                self.assertTrue(popup._preview_results.empty())
+                photo.assert_not_called()
+                popup.event_generate.assert_not_called()
 
     def test_stale_preview_result_is_dropped_without_render(self):
         img = mock.Mock()
@@ -929,6 +1009,24 @@ class PopupPerfRobustnessTests(unittest.TestCase):
         popup._render_image_preview.assert_not_called()
         img.close.assert_called_once_with()
 
+    def test_missing_worker_thumbnail_is_not_retried_on_tk(self):
+        popup = object.__new__(PopupWindow)
+        popup._items_inner = mock.Mock()
+        popup.db = mock.Mock()
+        entry = {"id": 7, "content_type": "image", "pinned": False, "preview": "Image", "timestamp": 1}
+        with mock.patch("app.popup_window.tk.Frame"), mock.patch("app.popup_window.tk.Label"):
+            popup._create_item_widget(entry, 0, decoded_thumbs={})
+        popup.db.get_image_data.assert_not_called()
+
+    def test_cached_thumbnail_releases_redundant_decoded_image(self):
+        popup = object.__new__(PopupWindow)
+        popup._thumb_cache = {}
+        decoded = mock.Mock()
+        with mock.patch("app.popup_window.tk.Label"):
+            popup._create_thumbnail(mock.Mock(), 9, "#000", {9: "cached"}, decoded)
+        self.assertEqual("cached", popup._thumb_cache[9])
+        decoded.close.assert_called_once_with()
+
     def test_thumbnail_from_decoded_image_needs_no_db_read(self):
         from PIL import Image as TestPILImage
         popup = object.__new__(PopupWindow)
@@ -936,7 +1034,7 @@ class PopupPerfRobustnessTests(unittest.TestCase):
         popup.db = mock.Mock()
         pil_thumb = TestPILImage.new("RGB", (8, 8), (0, 255, 0))
         with mock.patch("app.popup_window.ImageTk.PhotoImage", return_value="tk-image") as photo, \
-            mock.patch("app.popup_window.tk.Label", return_value=mock.Mock()) as label:
+            mock.patch("app.popup_window.tk.Label", return_value=mock.Mock()):
             result = PopupWindow._create_thumbnail(popup, mock.Mock(), 9, "#000", None, pil_thumb)
         photo.assert_called_once_with(pil_thumb)
         self.assertEqual("tk-image", popup._thumb_cache[9])

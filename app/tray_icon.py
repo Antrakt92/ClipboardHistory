@@ -2,9 +2,11 @@ import io
 import logging
 import os
 import threading
+
 import pystray
-from pystray import MenuItem as item, Menu as menu
 from PIL import Image
+from pystray import Menu as menu
+from pystray import MenuItem as item
 
 from app.config import APP_NAME, ICON_PATH
 from app.runtime_status import format_status_title, format_tray_status
@@ -98,7 +100,7 @@ class TrayIcon:
             return
 
         with open(ICON_PATH, "rb") as f:
-            image = Image.open(io.BytesIO(f.read()))
+            image = Image.open(io.BytesIO(f.read()), formats=("PNG",))
         image.load()
         self.icon = pystray.Icon(
             APP_NAME,

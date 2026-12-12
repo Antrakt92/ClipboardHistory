@@ -313,7 +313,7 @@ class ClipboardMonitor:
             if self._own_sequences:
                 try:
                     current = user32.GetClipboardSequenceNumber()
-                except Exception:
+                except (OSError, RuntimeError, ctypes.ArgumentError):
                     current = None
                 if current and current in self._own_sequences:
                     return True
@@ -622,7 +622,7 @@ class ClipboardMonitor:
             bmp_header += bf_off_bits.to_bytes(4, 'little')
 
             with io.BytesIO(bmp_header + dib_data) as src_buf:
-                img = Image.open(src_buf)
+                img = Image.open(src_buf, formats=("BMP",))
                 try:
                     with io.BytesIO() as buf:
                         img.save(buf, format="PNG")

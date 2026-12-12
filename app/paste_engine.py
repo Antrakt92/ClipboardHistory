@@ -4,12 +4,13 @@ import io
 import logging
 import threading
 import time
-import win32clipboard
+from contextlib import closing
 from dataclasses import dataclass
-from typing import Optional
+
+import win32clipboard
 
 from app.clipboard_access import try_open_clipboard
-from app.config import MAX_IMAGE_BYTES
+from app.stored_image import load_stored_png
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -50,7 +51,7 @@ CLIPBOARD_ALLOCATION_SLACK = 64 * 1024
 @dataclass(frozen=True)
 class ClipboardWriteResult:
     clipboard_set: bool
-    sequence: Optional[int] = None
+    sequence: int | None = None
     foreign_evidence: bool = False
 
 
@@ -59,21 +60,21 @@ class PasteStartResult:
     clipboard_set: bool
     started: bool
     content_type: str
-    reason: Optional[str] = None
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
 class PasteCompletion:
-    target_hwnd: Optional[int]
+    target_hwnd: int | None
     target_valid: bool
     focus_attempted: bool
-    focus_succeeded: Optional[bool]
-    focus_error: Optional[int]
+    focus_succeeded: bool | None
+    focus_error: int | None
     send_input_count: int
     expected_input_count: int
-    send_error: Optional[int]
+    send_error: int | None
     success: bool
-    reason: Optional[str] = None
+    reason: str | None = None
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -112,6 +113,16 @@ def _open_clipboard_retry(attempts=3, delay=0.05):
     if not opened:
         log.warning("Failed to open clipboard after %d attempts", attempts)
     return opened
+
+
+def _stored_png_to_dib(png_bytes):
+    """Keep Pillow diagnostics and partial conversions away from clipboard writes."""
+    try:
+        with closing(load_stored_png(png_bytes)) as img, io.BytesIO() as buf:
+            img.save(buf, format="BMP")
+            return buf.getvalue()[14:]
+    except Exception as error:
+        raise ValueError("Invalid stored image") from error
 
 
 class PasteEngine:
@@ -163,7 +174,7 @@ class PasteEngine:
                 reason="clipboard_write_failed",
             )
 
-        if write_result.sequence is None:
+        if not write_result.sequence:
             # The write did emit a clipboard update; keep its ignore-next state,
             # unless the readback saw foreign content: then our suppression
             # would eat someone else's copy, so drop it and let it record.
@@ -173,7 +184,7 @@ class PasteEngine:
                 clipboard_set=True,
                 started=False,
                 content_type=content_type,
-                reason="clipboard_verification_failed",
+                reason="clipboard_changed" if write_result.foreign_evidence else "clipboard_verification_failed",
             )
 
         if monitor:
@@ -208,6 +219,18 @@ class PasteEngine:
         inp._input.ki.dwFlags = flags
         return inp
 
+    @staticmethod
+    def _clipboard_cancel_reason(expected_sequence):
+        if expected_sequence is None:
+            return None
+        # A zero sequence cannot establish that the clipboard changed.
+        current = user32.GetClipboardSequenceNumber() if expected_sequence else 0
+        if not current:
+            return "clipboard_verification_failed"
+        if current != expected_sequence:
+            return "clipboard_changed"
+        return None
+
     def _focus_and_press(self, target_hwnd, expected_sequence=None):
         target_valid = bool(target_hwnd and user32.IsWindow(target_hwnd))
         focus_attempted = False
@@ -234,23 +257,27 @@ class PasteEngine:
 
         # Windows can deny activation or the user can switch windows during the delay.
         # Never inject a saved clipboard item into an unconfirmed foreground target.
-        clipboard_unchanged = expected_sequence is None or (
-            expected_sequence != 0 and user32.GetClipboardSequenceNumber() == expected_sequence
-        )
-        if (
-            not target_valid or not focus_succeeded or not modifiers_released or not clipboard_unchanged
-            or user32.GetForegroundWindow() != target_hwnd
-        ):
-            if not target_valid:
-                reason = "invalid_target"
-            elif not focus_succeeded:
-                reason = "focus_denied"
-            elif not modifiers_released:
+        reason = None
+        if not target_valid:
+            reason = "invalid_target"
+        elif not focus_succeeded:
+            reason = "focus_denied"
+        elif not modifiers_released:
+            reason = "modifiers_held"
+        elif user32.GetForegroundWindow() != target_hwnd:
+            reason = "focus_changed"
+
+        # Even if focus was lost, do not tell the user their copy is available
+        # for manual paste when its sequence no longer matches or cannot be read.
+        reason = self._clipboard_cancel_reason(expected_sequence) or reason
+        if reason is None:
+            # Recheck all three immediately before injection. Never release user-held keys.
+            if any(user32.GetAsyncKeyState(key) & 0x8000 for key in MODIFIER_KEYS):
                 reason = "modifiers_held"
-            elif not clipboard_unchanged:
-                reason = "clipboard_changed"
-            else:
+            elif user32.GetForegroundWindow() != target_hwnd:
                 reason = "focus_changed"
+            reason = self._clipboard_cancel_reason(expected_sequence) or reason
+        if reason is not None:
             return PasteCompletion(
                 target_hwnd=target_hwnd,
                 target_valid=target_valid,
@@ -262,46 +289,6 @@ class PasteEngine:
                 send_error=None,
                 success=False,
                 reason=reason,
-            )
-
-        # One-frame recheck right before injection; never synthesize a release of user-held keys.
-        if any(user32.GetAsyncKeyState(key) & 0x8000 for key in MODIFIER_KEYS):
-            return PasteCompletion(
-                target_hwnd=target_hwnd,
-                target_valid=target_valid,
-                focus_attempted=focus_attempted,
-                focus_succeeded=focus_succeeded,
-                focus_error=focus_error,
-                send_input_count=0,
-                expected_input_count=EXPECTED_INPUT_COUNT,
-                send_error=None,
-                success=False,
-                reason="modifiers_held",
-            )
-
-        # Final gate immediately before injection: focus or clipboard may have
-        # changed while the modifier wait and input assembly ran. Residual and
-        # accepted: a recycled HWND owned by a foreground window is
-        # indistinguishable from the original target from user mode.
-        if user32.GetForegroundWindow() != target_hwnd:
-            gated_reason = "focus_changed"
-        elif (expected_sequence not in (None, 0)
-                and user32.GetClipboardSequenceNumber() != expected_sequence):
-            gated_reason = "clipboard_changed"
-        else:
-            gated_reason = None
-        if gated_reason is not None:
-            return PasteCompletion(
-                target_hwnd=target_hwnd,
-                target_valid=target_valid,
-                focus_attempted=focus_attempted,
-                focus_succeeded=focus_succeeded,
-                focus_error=focus_error,
-                send_input_count=0,
-                expected_input_count=EXPECTED_INPUT_COUNT,
-                send_error=None,
-                success=False,
-                reason=gated_reason,
             )
 
         # Ctrl+V via SendInput (more reliable than deprecated keybd_event)
@@ -369,22 +356,12 @@ class PasteEngine:
 
     def _set_clipboard_image(self, png_bytes):
         try:
-            if not png_bytes or len(png_bytes) > MAX_IMAGE_BYTES:
-                log.debug(
-                    "PNG image missing or too large (%s bytes), skipping clipboard write",
-                    len(png_bytes) if png_bytes else 0,
-                )
-                return ClipboardWriteResult(False)
-            from PIL import Image
-
-            with io.BytesIO(png_bytes) as src_buf:
-                img = Image.open(src_buf)
-                try:
-                    with io.BytesIO() as buf:
-                        img.save(buf, format="BMP")
-                        dib_data = buf.getvalue()[14:]
-                finally:
-                    img.close()
+            dib_data = _stored_png_to_dib(png_bytes)
+        except ValueError:
+            # Decoder errors can contain private input. Log no exception details.
+            log.debug("Stored image could not be converted for paste")
+            return ClipboardWriteResult(False)
+        try:
             if not _open_clipboard_retry():
                 return ClipboardWriteResult(False)
             try:

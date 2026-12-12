@@ -1,6 +1,7 @@
-import logging
 import json
+import logging
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -20,6 +21,7 @@ PRIVACY_SETTINGS_PATH = os.path.join(_DATA_DIR, "privacy.json")
 
 # Migrate old DB from project root if it exists and new location is empty
 _OLD_DB = os.path.join(APP_DIR, "clipboard_history.db")
+DB_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 
 
 # Single source for the unpinned-retention policy: app.database enforces the
@@ -30,6 +32,35 @@ MAX_RETENTION_DAYS = 365
 
 def ensure_data_dir(data_dir=_DATA_DIR):
     os.makedirs(data_dir, exist_ok=True)
+
+
+def db_file_exists(path):
+    """Keep access errors distinct from absent files, including during recovery."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def check_new_db_sidecars(db_path):
+    """Do not attach leftover recovery files to a newly created database."""
+    for suffix in DB_SIDECAR_SUFFIXES:
+        if db_file_exists(f"{db_path}{suffix}"):
+            raise sqlite3.OperationalError(
+                f"Cannot create history database while a {suffix} sidecar exists. "
+                "Preserve the files for recovery."
+            )
+
+
+def _is_executable_name(name):
+    if not isinstance(name, str) or name != name.strip() or not name.casefold().endswith(".exe"):
+        return False
+    if any(ord(char) < 32 or char in '<>:"/\\|?*' for char in name):
+        return False
+    # Windows reserves these device names even with an extension.
+    stem = name.partition(".")[0].rstrip(" ").casefold()
+    return not re.fullmatch(r"con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]", stem)
 
 
 def load_privacy_settings(path=None):
@@ -52,8 +83,7 @@ def load_privacy_settings(path=None):
         raise ValueError("excluded_processes must be a list of at most 64 executable names")
     exclusions = []
     for raw_name in raw_exclusions:
-        if (not isinstance(raw_name, str) or not raw_name or raw_name != raw_name.strip()
-                or any(char in raw_name for char in "/\\:") or not raw_name.casefold().endswith(".exe")):
+        if not _is_executable_name(raw_name):
             raise ValueError("excluded_processes entries must be executable names ending in .exe")
         name = raw_name.casefold()
         if name not in exclusions:
@@ -63,8 +93,6 @@ def load_privacy_settings(path=None):
 
 def migrate_legacy_db(old_db=_OLD_DB, db_path=DB_PATH):
     """Publish a consistent snapshot; retain the legacy files as a recovery copy."""
-    if not os.path.exists(old_db) or os.path.exists(db_path):
-        return
     staged_path = None
     busy_since = None
     started_at = time.monotonic()
@@ -74,7 +102,7 @@ def migrate_legacy_db(old_db=_OLD_DB, db_path=DB_PATH):
         now = time.monotonic()
         if now - started_at >= 30:
             raise sqlite3.OperationalError("Legacy database migration exceeded its startup time limit")
-        if status in (5, 6):  # SQLITE_BUSY / SQLITE_LOCKED, including Python 3.8.
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             if busy_since is None:
                 busy_since = now
             elif now - busy_since >= 3:
@@ -83,19 +111,26 @@ def migrate_legacy_db(old_db=_OLD_DB, db_path=DB_PATH):
             busy_since = None
 
     try:
+        if db_file_exists(db_path) or not db_file_exists(old_db):
+            return
         destination_dir = os.path.dirname(os.path.abspath(db_path))
         ensure_data_dir(destination_dir)
+        check_new_db_sidecars(db_path)
         fd, staged_path = tempfile.mkstemp(prefix=".clipboard-migration-", suffix=".db", dir=destination_dir)
         os.close(fd)
         source_uri = Path(old_db).resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(source_uri, uri=True, timeout=0.05)) as source:
-            with closing(sqlite3.connect(staged_path)) as destination:
-                source.backup(destination, pages=256, progress=check_backup_progress, sleep=0.05)
-                # Publish one self-contained database, never a partially moved WAL family.
-                destination.execute("PRAGMA journal_mode=DELETE").fetchone()
-                if destination.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise sqlite3.DatabaseError("Legacy database snapshot failed integrity validation")
-        # Windows rename is atomic and refuses to replace a concurrently created target.
+        with (
+            closing(sqlite3.connect(source_uri, uri=True, timeout=0.05)) as source,
+            closing(sqlite3.connect(staged_path)) as destination,
+        ):
+            source.backup(destination, pages=256, progress=check_backup_progress, sleep=0.05)
+            # Publish one self-contained database, never a partially moved WAL family.
+            destination.execute("PRAGMA journal_mode=DELETE").fetchone()
+            if destination.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("Legacy database snapshot failed integrity validation")
+        # A sidecar may have appeared during the backup. Windows rename itself
+        # refuses to replace a concurrently created main file.
+        check_new_db_sidecars(db_path)
         os.rename(staged_path, db_path)
         _log.info("Migrated legacy database; original files retained as a recovery copy")
     except (OSError, sqlite3.Error):
@@ -103,7 +138,7 @@ def migrate_legacy_db(old_db=_OLD_DB, db_path=DB_PATH):
         raise
     finally:
         if staged_path is not None:
-            for suffix in ("", "-wal", "-shm", "-journal"):
+            for suffix in ("", *DB_SIDECAR_SUFFIXES):
                 try:
                     os.remove(staged_path + suffix)
                 except FileNotFoundError:

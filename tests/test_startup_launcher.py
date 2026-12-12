@@ -55,7 +55,10 @@ class StartupLauncherTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0)
             argv, cwd = json.loads(output.read_text())
             self.assertEqual(argv, [str(script)])
-            self.assertEqual(Path(cwd), Path(directory))
+            # A runner may use an 8.3 alias for TEMP while GetCurrentDirectory
+            # returns the long path. Verify the actual directory and script.
+            self.assertTrue(Path(cwd).samefile(directory), (cwd, directory))
+            self.assertTrue((Path(cwd) / script.name).samefile(script))
             self.assertNotEqual(subprocess.run([launcher, "--check", sys.executable, str(script) + ".missing"],
                                               timeout=10, check=False).returncode, 0)
             with mock.patch.object(startup_launcher.subprocess, "run") as compile_again:

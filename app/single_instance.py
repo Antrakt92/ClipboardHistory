@@ -2,7 +2,6 @@ import ctypes
 import ctypes.wintypes
 from dataclasses import dataclass
 
-
 MUTEX_NAME = "ClipboardHistoryManager_SingleInstance"
 ERROR_ALREADY_EXISTS = 183
 

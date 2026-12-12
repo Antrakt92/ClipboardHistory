@@ -3,7 +3,14 @@ import unittest
 from unittest import mock
 
 from app import hotkey_manager
-from app.hotkey_manager import HotkeyManager, HOTKEY_ID, MOD_CTRL, MOD_NOREPEAT, MOD_SHIFT, VK_V
+from app.hotkey_manager import (
+    HOTKEY_ID,
+    MOD_CTRL,
+    MOD_NOREPEAT,
+    MOD_SHIFT,
+    VK_V,
+    HotkeyManager,
+)
 
 
 class FakeUser32:

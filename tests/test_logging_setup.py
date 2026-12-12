@@ -10,7 +10,7 @@ from app import logging_setup
 
 class LoggingSetupTests(unittest.TestCase):
     def setUp(self):
-        self.logger = logging.Logger("test-clipboard-logging")
+        self.logger = logging.getLogger(self.id())
         self.logger.propagate = False
 
     def tearDown(self):

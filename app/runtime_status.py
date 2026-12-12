@@ -2,7 +2,6 @@ import threading
 import time
 from dataclasses import dataclass
 
-
 ISSUE_ORDER = ("hotkey", "clipboard_listener", "clipboard_read")
 
 

@@ -3,7 +3,6 @@ import os
 import sys
 from logging.handlers import RotatingFileHandler
 
-
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 DATE_FORMAT = "%H:%M:%S"
 APP_HANDLER_ATTR = "_clipboard_history_handler"
@@ -24,8 +23,8 @@ def _remove_app_handlers(logger):
         logger.removeHandler(handler)
         try:
             handler.close()
-        except Exception:
-            pass
+        except (OSError, ValueError):
+            logger.debug("Could not close the previous logging handler")
 
 
 def _mark_app_handler(handler):

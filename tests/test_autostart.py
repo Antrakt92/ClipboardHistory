@@ -1,7 +1,7 @@
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from app import autostart
@@ -101,9 +101,9 @@ class AutostartTests(unittest.TestCase):
             command = autostart._build_autostart_command(launcher=str(launcher))
             with mock.patch.object(autostart.winreg, "OpenKey", return_value=key), \
                 mock.patch.object(autostart.winreg, "QueryValueEx", return_value=(command, autostart.winreg.REG_SZ)), \
-                mock.patch.object(autostart, "launcher_path", return_value=launcher):
-                with self.assertLogs("app.autostart", level="WARNING"):
-                    self.assertTrue(autostart.is_autostart_enabled())
+                mock.patch.object(autostart, "launcher_path", return_value=launcher), \
+                self.assertLogs("app.autostart", level="WARNING"):
+                self.assertTrue(autostart.is_autostart_enabled())
 
     def test_is_autostart_enabled_rejects_missing_stale_error_and_non_string_values(self):
         key = FakeKey()
@@ -118,12 +118,12 @@ class AutostartTests(unittest.TestCase):
             (autostart._build_autostart_command(expected_python, expected_script), autostart.winreg.REG_DWORD),
         ]
         for value in cases:
-            with self.subTest(value=value):
-                with mock.patch.object(autostart.winreg, "OpenKey", return_value=key), \
-                    mock.patch.object(autostart.winreg, "QueryValueEx", return_value=value), \
-                    mock.patch.object(autostart, "_get_pythonw_path", return_value=expected_python), \
-                    mock.patch.object(autostart, "SCRIPT_PATH", expected_script):
-                    self.assertFalse(autostart.is_autostart_enabled())
+            with self.subTest(value=value), \
+                mock.patch.object(autostart.winreg, "OpenKey", return_value=key), \
+                mock.patch.object(autostart.winreg, "QueryValueEx", return_value=value), \
+                mock.patch.object(autostart, "_get_pythonw_path", return_value=expected_python), \
+                mock.patch.object(autostart, "SCRIPT_PATH", expected_script):
+                self.assertFalse(autostart.is_autostart_enabled())
 
         with mock.patch.object(autostart.winreg, "OpenKey", side_effect=FileNotFoundError):
             self.assertFalse(autostart.is_autostart_enabled())

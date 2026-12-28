@@ -125,6 +125,20 @@ class ApplicationStartupTests(unittest.TestCase):
         self.assertEqual([mock.call(123), mock.call(456)], app.popup.show.call_args_list)
         app._refresh_status_ui.assert_called_once_with()
 
+    def test_pause_invalidates_pending_reads_and_shutdown_cancels_paste_first(self):
+        app = self.app_class.__new__(self.app_class)
+        app.recording_state = self.namespace["RecordingState"]()
+        app._schedule_status_refresh = mock.Mock()
+        services = mock.Mock()
+        app.monitor, app.paste_engine = services.monitor, services.paste_engine
+        app.hotkey = app.tray = app.db = None
+        self.assertTrue(app._toggle_recording_pause())
+        self.assertFalse(app._toggle_recording_pause())
+        app._stop_components()
+        self.assertEqual([
+            mock.call.monitor.cancel_pending_read(), mock.call.paste_engine.stop(), mock.call.monitor.stop(),
+        ], services.mock_calls)
+
     def test_startup_does_not_construct_popup(self):
         root = mock.Mock()
         replacements = {name: mock.Mock() for name in (
@@ -167,6 +181,15 @@ class ApplicationStartupTests(unittest.TestCase):
             app = self.app_class()
         worker.stop.assert_called_once()
         self.assertIn("hotkey", [issue.key for issue in app.status_store.snapshot()])
+
+    def test_notices_only_report_loss_of_current_hotkey_worker(self):
+        app = self.app_class.__new__(self.app_class)
+        app._set_runtime_issue = mock.Mock()
+        app.hotkey = mock.Mock(error_message=None, error_code=None)
+        app._on_hotkey_lost(mock.Mock())
+        app._set_runtime_issue.assert_not_called()
+        app._on_hotkey_lost(app.hotkey)
+        app._set_runtime_issue.assert_called_once_with("hotkey", "Hotkey unavailable", "Hotkey listener stopped", None)
 
     def test_tray_open_retries_failed_hotkey_registration(self):
         app = self.app_class.__new__(self.app_class)

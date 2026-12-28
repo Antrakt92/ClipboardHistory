@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 from unittest import mock
 
-from app.paste_engine import PasteCompletion, PasteStartResult
+from app.paste_engine import PasteCompletion, PasteEngine, PasteStartResult
 from app.popup_window import (
     CLEAR_UNPINNED_ACTION,
     CLEAR_UNPINNED_LABEL,
@@ -200,6 +200,8 @@ class FakePasteEngine:
         )
         self.calls = []
         self.on_complete = None
+        self.begin_request = mock.Mock(return_value=object())
+        self.request = None
 
     def paste(
         self,
@@ -209,7 +211,9 @@ class FakePasteEngine:
         monitor=None,
         image_data=None,
         on_complete=None,
+        request=None,
     ):
+        self.request = request
         self.calls.append((content, content_type, target_hwnd, monitor, image_data))
         self.on_complete = on_complete
         return self.start_result
@@ -359,6 +363,7 @@ class FakeClearPopup:
         self._pending_clear_action = None
         self._clear_reset_after_id = None
         self._clear_pending = False
+        self.on_notice = mock.Mock()
         self._clear_results = queue.Queue()
         self._clear_unpinned_btn = FakeClearButton(CLEAR_UNPINNED_LABEL)
         self._delete_all_btn = FakeClearButton(DELETE_ALL_LABEL)
@@ -371,7 +376,7 @@ class FakeClearPopup:
         self.search_entry.get.return_value = ""
         self._search_after_id = None
         self._work_thread_factory = ImmediateClearThread
-        self.generated_events = []
+        self.event_generate = mock.Mock()
 
     def after(self, delay, callback):
         after_id = f"after-{len(self.after_callbacks) + 1}"
@@ -380,11 +385,6 @@ class FakeClearPopup:
 
     def after_cancel(self, after_id):
         self.after_cancelled.append(after_id)
-
-    def event_generate(self, name, when="tail"):
-        self.generated_events.append((name, when))
-        if name == "<<ClearDone>>":
-            self._on_clear_done()
 
     def _request_search(self, query, reset=False):
         self.load_calls.append((query, reset))
@@ -407,8 +407,8 @@ class FakeClearPopup:
     def _run_clear_worker(self, action):
         return PopupWindow._run_clear_worker(self, action)
 
-    def _on_clear_done(self, _event=None):
-        return PopupWindow._on_clear_done(self, _event)
+    def _on_clear_done(self):
+        return PopupWindow._on_clear_done(self)
 
 
 class ImmediateClearThread:
@@ -439,6 +439,32 @@ class DeferredClearThread:
 
 
 class PopupClearActionTests(unittest.TestCase):
+    def test_expired_confirmation_cannot_delete_when_timer_dispatch_is_late(self):
+        popup = FakeClearPopup()
+        with mock.patch("app.popup_window.time.monotonic", side_effect=[100, 103]):
+            PopupWindow._confirm_clear_action(popup, DELETE_ALL_ACTION)
+            PopupWindow._confirm_clear_action(popup, DELETE_ALL_ACTION)
+        self.assertEqual(0, popup.db.clear_all_calls)
+        self.assertEqual("Delete all?", popup._delete_all_btn.text)
+
+    def test_failed_timer_never_leaves_delete_armed(self):
+        popup = FakeClearPopup()
+        popup.after = mock.Mock(side_effect=RuntimeError)
+        for _ in range(2):
+            PopupWindow._confirm_clear_action(popup, DELETE_ALL_ACTION)
+        self.assertEqual(0, popup.db.clear_all_calls)
+        self.assertIsNone(popup._pending_clear_action)
+
+    def test_clear_error_is_visible_and_worker_does_not_signal_tk(self):
+        popup = FakeClearPopup()
+        popup.db.clear_all = mock.Mock(side_effect=RuntimeError)
+        with self.assertLogs("app.popup_window", level="ERROR"):
+            PopupWindow._confirm_clear_action(popup, DELETE_ALL_ACTION)
+            PopupWindow._confirm_clear_action(popup, DELETE_ALL_ACTION)
+        popup.event_generate.assert_not_called()
+        popup.on_notice.assert_called_once_with("Could not clear clipboard history")
+        self.assertFalse(popup._clear_pending)
+
     def test_clear_completion_refreshes_the_new_query_or_skips_hidden_popup(self):
         for visible in (True, False):
             with self.subTest(visible=visible):
@@ -454,6 +480,9 @@ class PopupClearActionTests(unittest.TestCase):
                     popup._search_after_id = "debounced-search"
                 worker = DeferredClearThread.instances[0]
                 worker._target(*worker._args)
+                self.assertTrue(popup._clear_pending)
+                _, poll = list(popup.after_callbacks.values())[-1]
+                poll()
                 self.assertFalse(popup._clear_pending)
                 self.assertEqual([("new", True)] if visible else [], popup.load_calls)
                 if visible:
@@ -530,6 +559,7 @@ class PopupClearActionTests(unittest.TestCase):
 
         PopupWindow._confirm_clear_action(popup, CLEAR_UNPINNED_ACTION)
         PopupWindow._confirm_clear_action(popup, CLEAR_UNPINNED_ACTION)
+        PopupWindow._confirm_clear_action(popup, DELETE_ALL_ACTION)
 
         self.assertEqual(1, len(DeferredClearThread.instances))
         self.assertEqual(0, popup.db.clear_unpinned_calls)
@@ -538,6 +568,57 @@ class PopupClearActionTests(unittest.TestCase):
 
 
 class PopupPasteActionTests(unittest.TestCase):
+    def test_external_copy_during_entry_lookup_cancels_paste_before_write(self):
+        popup = FakePopup(PasteEngine())
+        with mock.patch("app.paste_engine.user32") as user, \
+            mock.patch("app.paste_engine.kernel32"), \
+            mock.patch("app.paste_engine.win32clipboard") as clipboard:
+            user.GetClipboardSequenceNumber.return_value = 10
+
+            def slow_lookup(entry_id):
+                user.GetClipboardSequenceNumber.return_value = 11
+                return popup.db.entries[entry_id]
+
+            popup.db.get_entry = slow_lookup
+            popup.monitor = mock.Mock()
+            with self.assertLogs("app.popup_window", level="WARNING"):
+                PopupWindow._on_item_click(popup, 1)
+            clipboard.OpenClipboard.assert_not_called()
+        self.assertEqual(["Clipboard changed during paste; automatic paste cancelled"], popup.notices)
+
+    def test_new_selection_supersedes_image_waiting_for_worker(self):
+        engine = PasteEngine()
+        popup = FakePopup(engine)
+        popup.db.entries[1].update(content_type="image", image_data=b"synthetic")
+        popup._paste_thread_factory = mock.Mock()
+        with mock.patch("app.paste_engine.user32") as user, \
+            mock.patch.object(engine, "_set_clipboard_image") as write:
+            user.GetClipboardSequenceNumber.return_value = 12
+            PopupWindow._on_item_click(popup, 1)
+            job = popup._paste_thread_factory.call_args.kwargs
+            engine.begin_request()
+            job["target"](*job["args"])
+        write.assert_not_called()
+        self.assertEqual([], popup.notices)
+
+    def test_superseded_request_has_no_notice_or_touch(self):
+        engine = FakePasteEngine(PasteStartResult(False, False, "text", "superseded"))
+        popup = FakePopup(engine)
+        PopupWindow._on_item_click(popup, 1)
+        engine.begin_request.assert_called_once_with()
+        self.assertIs(engine.begin_request.return_value, engine.request)
+        engine.on_complete(SimpleNamespace(success=False, reason="superseded"))
+        self.assertEqual([], popup.notices)
+        self.assertEqual([], popup.db.touched)
+
+    def test_image_worker_start_failure_reports_failure(self):
+        popup = FakePopup(FakePasteEngine())
+        popup.db.entries[1].update(content_type="image", image_data=b"synthetic")
+        popup._paste_thread_factory = mock.Mock(side_effect=RuntimeError)
+        PopupWindow._on_item_click(popup, 1)
+        self.assertEqual(["Could not copy to clipboard"], popup.notices)
+        self.assertEqual([], popup.paste_engine.calls)
+
     def test_item_click_does_not_touch_entry_immediately(self):
         paste_engine = FakePasteEngine()
         popup = FakePopup(paste_engine)
@@ -593,11 +674,13 @@ class PopupPasteActionTests(unittest.TestCase):
         popup._notify_paste_result(True, "clipboard_verification_failed")
         popup._notify_paste_result(True, "modifiers_held")
         popup._notify_paste_result(False, "clipboard_changed")
+        popup._notify_paste_result(False, "clipboard_verification_failed")
         self.assertEqual(
             ["Clipboard changed during paste; automatic paste cancelled",
              "Automatic paste cancelled because the clipboard could not be verified",
              "Copied to clipboard; automatic paste cancelled",
-             "Could not copy to clipboard"],
+             "Clipboard changed during paste; automatic paste cancelled",
+             "Automatic paste cancelled because the clipboard could not be verified"],
             popup.notices,
         )
 
@@ -622,8 +705,10 @@ class PopupPasteActionTests(unittest.TestCase):
         PopupWindow._on_item_click(popup, 2)
         self.assertTrue(popup.closed)
         self.assertEqual([], paste_engine.calls)
+        paste_engine.begin_request.assert_called_once_with()
         self.assertTrue(workers[0].daemon)
         workers[0].target(*workers[0].args)
+        self.assertIs(paste_engine.request, paste_engine.begin_request.return_value)
         self.assertEqual("image", paste_engine.calls[0][1])
 
     def test_after_failure_is_logged_and_does_not_touch_entry(self):
@@ -642,6 +727,8 @@ class PopupPasteActionTests(unittest.TestCase):
 class PopupSearchSafetyTests(unittest.TestCase):
     def make_async_popup(self):
         popup = object.__new__(PopupWindow)
+        popup._clear_pending = False
+        popup._thumb_cache = {}
         popup._visible = True
         popup._search_generation = 0
         popup._search_pending = False
@@ -683,6 +770,49 @@ class PopupSearchSafetyTests(unittest.TestCase):
             "новый", reset=True, preserve_scroll=False, page=([{"id": "новый"}], 1), thumbs={},
         )
         self.assertFalse(popup._search_pending)
+
+    def test_superseded_page_stops_decoding_and_reused_thumbnails_skip_reads(self):
+        popup, workers = self.make_async_popup()
+        popup._thumb_cache = {1: object()}
+        page = ([{"id": i, "content_type": "image"} for i in range(1, 4)], 3)
+        popup.db.search_history_page.side_effect = [page, ([], 0)]
+        image = mock.Mock()
+
+        def decode(_db, entry_id, _size):
+            popup._request_search("next", reset=True)
+            return image
+
+        with mock.patch("app.popup_window._read_popup_image", side_effect=decode) as read:
+            popup._request_search(None, reset=True)
+            workers[0].target()
+            popup._poll_search_results()
+        self.assertEqual([2], [call.args[1] for call in read.call_args_list])
+        image.close.assert_called_once_with()
+
+    def test_load_more_during_debounce_refreshes_changed_query(self):
+        popup = self.make_popup(query="new", loaded_query="old")
+        popup._loaded_limit = HISTORY_PAGE_SIZE
+        popup._total_items = 80
+        popup._load_more_items()
+        popup._request_search.assert_called_once_with("new", reset=True)
+        self.assertEqual(HISTORY_PAGE_SIZE, popup._loaded_limit)
+
+    def test_edit_invalidates_old_page_before_debounce_fires(self):
+        popup, workers = self.make_async_popup()
+        popup._last_search_text = "old"
+        popup._search_after_id = None
+        popup.search_entry = mock.Mock()
+        popup.search_entry.get.return_value = "new"
+        popup._request_search("old", reset=True)
+        workers[0].target()
+        popup._on_search_change()
+        popup._poll_search_results()
+        popup._load_items.assert_not_called()
+        popup.after_cancel = mock.Mock()
+        popup._do_search()
+        workers[1].target()
+        popup._poll_search_results()
+        self.assertEqual("new", popup._load_items.call_args.args[0])
 
     def test_inflight_search_cannot_replace_newer_query(self):
         popup, workers = self.make_async_popup()
@@ -739,17 +869,22 @@ class PopupSearchSafetyTests(unittest.TestCase):
             (None, "Nothing here yet\nCopy something to get started"),
         ):
             with self.subTest(query=query):
-                popup = mock.Mock()
-                popup._visible = True
+                popup, workers = self.make_async_popup()
                 popup._current_search_query = query
                 popup._loaded_limit = 60
-                popup._thumb_cache = {}
+                popup._items_inner = mock.Mock()
                 popup._items_inner.winfo_children.return_value = []
-                popup.db.get_history_page.return_value = ([], 0)
+                popup._update_history_footer = mock.Mock()
+                popup._hide_image_preview = mock.Mock()
+                del popup._load_items
+                popup.db.search_history_page.side_effect = [([], 0)]
+                popup._request_search(query)
+                workers[0].target()
                 with mock.patch("app.popup_window.tk.Label") as label:
-                    PopupWindow._load_items(popup)
+                    popup._poll_search_results()
                 self.assertEqual(message, label.call_args.kwargs["text"])
-                popup.db.get_history_page.assert_called_once_with(limit=60, search_query=query)
+                popup.db.search_history_page.assert_called_once_with(limit=60, search_query=query)
+                popup.db.get_history_page.assert_not_called()
                 popup.db.get_history_count.assert_not_called()
                 popup.db.get_history.assert_not_called()
                 self.assertEqual(HISTORY_PAGE_SIZE, popup._loaded_limit)
@@ -791,6 +926,7 @@ class PopupSearchSafetyTests(unittest.TestCase):
 
     def make_popup(self, query="", loaded_query=None):
         popup = object.__new__(PopupWindow)
+        popup._clear_pending = False
         popup._visible = True
         popup._current_search_query = loaded_query
         popup._search_requested_query = loaded_query
@@ -818,6 +954,26 @@ class PopupSearchSafetyTests(unittest.TestCase):
         widget.winfo_class.return_value = "Entry"
         popup._delete_selected(SimpleNamespace(widget=widget))
         popup._delete_item.assert_not_called()
+
+    def test_pending_clear_rejects_all_row_actions_before_database_access(self):
+        popup = self.make_popup()
+        popup.db = mock.Mock()
+        popup.db.get_entry.return_value = None
+        popup._clear_pending = True
+        PopupWindow._on_item_click(popup, 1)
+        PopupWindow._toggle_pin(popup, 1)
+        PopupWindow._delete_item(popup, 1)
+        popup._paste_selected()
+        popup._pin_selected()
+        popup._delete_selected()
+        self.assertEqual([], popup.db.mock_calls)
+        popup._request_search.assert_not_called()
+        popup._on_item_click.assert_not_called()
+        popup._toggle_pin.assert_not_called()
+        popup._delete_item.assert_not_called()
+        popup._clear_pending = False
+        popup._paste_selected()
+        popup._on_item_click.assert_called_once_with(1)
 
     def test_keyboard_actions_do_not_use_selection_from_previous_search(self):
         for action, effect in (
@@ -851,6 +1007,7 @@ class PopupSearchSafetyTests(unittest.TestCase):
                 popup = object.__new__(PopupWindow)
                 popup._visible = True
                 popup._current_search_query = "current"
+                popup._clear_pending = False
                 popup._search_requested_query = "current"
                 popup._search_pending = False
                 popup._search_after_id = None
@@ -867,6 +1024,7 @@ class PopupPerfRobustnessTests(unittest.TestCase):
 
     def test_poll_schedule_failure_does_not_raise(self):
         popup = object.__new__(PopupWindow)
+        popup._thumb_cache = {}
         popup._visible = True
         popup._search_generation = 0
         popup._search_pending = False
@@ -933,6 +1091,7 @@ class PopupPerfRobustnessTests(unittest.TestCase):
 
     def test_load_more_idle_loads_next_page(self):
         popup = object.__new__(PopupWindow)
+        popup._ensure_current_search = mock.Mock(return_value=True)
         popup._visible = True
         popup._search_pending = False
         popup._loaded_limit = HISTORY_PAGE_SIZE
@@ -980,6 +1139,7 @@ class PopupPerfRobustnessTests(unittest.TestCase):
         popup.event_generate = mock.Mock()
         popup._preview_results = queue.Queue()
         popup._thumb_cache = {}
+        popup._search_generation = 1
         for fmt, byte_limit, pixel_limit in (("BMP", 1000, 16), ("PNG", 1, 16), ("PNG", 1000, 15)):
             with self.subTest(fmt=fmt, byte_limit=byte_limit, pixel_limit=pixel_limit):
                 with io.BytesIO() as buf, Image.new("RGB", (4, 4)) as image:
@@ -989,7 +1149,7 @@ class PopupPerfRobustnessTests(unittest.TestCase):
                     mock.patch("app.config.MAX_IMAGE_PIXELS", pixel_limit), \
                     mock.patch("app.popup_window.ImageTk.PhotoImage") as photo, \
                     mock.patch("app.popup_window.tk.Label"):
-                    thumbs = popup._decode_page_thumbnails(([{"id": 7, "content_type": "image"}], 1))
+                    thumbs = popup._decode_page_thumbnails(([{"id": 7, "content_type": "image"}], 1), 1, set())
                     popup._load_image_preview(7, mock.Mock(), 1)
                     popup._create_thumbnail(mock.Mock(), 7, "#000")
                 self.assertFalse(thumbs)

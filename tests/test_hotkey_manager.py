@@ -51,6 +51,20 @@ class FakeKernel32:
 
 
 class HotkeyManagerTests(unittest.TestCase):
+    def test_unexpected_loop_exit_notifies_after_unregistration(self):
+        for result in (-1, 0):
+            user = FakeUser32()
+            user.GetMessageW = mock.Mock(return_value=result)
+            lost = []
+            manager = HotkeyManager(
+                on_activate=mock.Mock(),
+                on_lost=lambda worker, seen=lost: seen.append((worker.registered, worker.error_code)),
+            )
+            with self.subTest(result=result), mock.patch.object(hotkey_manager, "user32", user), \
+                    mock.patch.object(hotkey_manager, "kernel32", FakeKernel32(error=6)):
+                manager._run()
+                self.assertEqual([(False, 6 if result == -1 else None)], lost)
+
     def test_callback_error_does_not_disable_following_hotkeys(self):
         fake_user32 = FakeUser32()
         deliveries = iter((1, 1, 0))
@@ -119,7 +133,8 @@ class HotkeyManagerTests(unittest.TestCase):
 
     def test_stop_from_worker_callback_does_not_join_itself(self):
         fake_user32 = FakeUser32()
-        manager = HotkeyManager(on_activate=lambda: manager.stop(timeout=0))
+        lost = mock.Mock()
+        manager = HotkeyManager(on_activate=lambda: manager.stop(timeout=0), on_lost=lost)
         manager._thread = threading.current_thread()
         deliveries = iter((1, 0))
 
@@ -135,6 +150,7 @@ class HotkeyManagerTests(unittest.TestCase):
 
         self.assertEqual([(None, HOTKEY_ID)], fake_user32.unregister_calls)
         self.assertFalse(manager.registered)
+        lost.assert_not_called()
 
     def test_message_loop_error_unregisters_and_reports_failure(self):
         fake_user32 = FakeUser32()

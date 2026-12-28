@@ -258,6 +258,7 @@ class PopupWindow(customtkinter.CTkToplevel):
         self._preview_seq = 0
         self._preview_results = queue.Queue()
         self._pending_clear_action = None
+        self._clear_deadline = 0.0
         self._clear_reset_after_id = None
         self._clear_pending = False
         self._clear_results = queue.Queue()
@@ -292,7 +293,6 @@ class PopupWindow(customtkinter.CTkToplevel):
         # thread-safe); they queue decoded images and wake the UI thread
         # with event_generate, the documented cross-thread mechanism.
         self.bind("<<ImagePreviewReady>>", self._on_preview_ready)
-        self.bind("<<ClearDone>>", self._on_clear_done)
 
         # Start hidden — show() will make it visible
         self.withdraw()
@@ -491,9 +491,7 @@ class PopupWindow(customtkinter.CTkToplevel):
         def _on_mousewheel(event):
             self._canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
-        self._canvas.bind("<MouseWheel>", _on_mousewheel)
-        self._items_inner.bind("<MouseWheel>", _on_mousewheel)
-        # Also bind on the toplevel so wheel works everywhere
+        # Child bindtags already include this toplevel.
         self.bind("<MouseWheel>", _on_mousewheel)
 
         self._canvas.configure(yscrollincrement=20)
@@ -570,7 +568,7 @@ class PopupWindow(customtkinter.CTkToplevel):
         loading.pack(pady=50)
         self._update_history_footer(0)
 
-    def _load_items(self, search_query=None, reset=False, preserve_scroll=False, page=None,
+    def _load_items(self, search_query=None, reset=False, preserve_scroll=False, *, page,
                     search_error=False, thumbs=None):
         if not self._visible:
             return
@@ -597,13 +595,7 @@ class PopupWindow(customtkinter.CTkToplevel):
         old_cache = self._thumb_cache
         self._thumb_cache = {}
 
-        if page is None:
-            entries, self._total_items = self.db.get_history_page(
-                limit=max(HISTORY_PAGE_SIZE, self._loaded_limit),
-                search_query=self._current_search_query,
-            )
-        else:
-            entries, self._total_items = page
+        entries, self._total_items = page
         self._loaded_limit = _clamp_history_limit(self._loaded_limit, self._total_items)
 
         if not entries:
@@ -658,12 +650,7 @@ class PopupWindow(customtkinter.CTkToplevel):
                 self._load_more_btn.pack_forget()
 
     def _load_more_items(self):
-        if not self._visible:
-            return
-        if self._search_pending:
-            # A search is already in flight: refresh if the rows went stale
-            # instead of silently dropping the click.
-            self._ensure_current_search()
+        if not self._ensure_current_search():
             return
         if self._loaded_limit >= self._total_items:
             return
@@ -688,12 +675,9 @@ class PopupWindow(customtkinter.CTkToplevel):
 
             # A missing worker result means the image was unavailable or rejected.
             # Do not retry the same decode on the Tk thread.
-            thumb = None
-            if decoded_thumbs is None or entry["id"] in decoded_thumbs:
-                thumb = self._create_thumbnail(
-                    row, entry["id"], normal_bg, old_thumb_cache,
-                    decoded_thumbs[entry["id"]] if decoded_thumbs is not None else None,
-                )
+            thumb = self._create_thumbnail(
+                row, entry["id"], normal_bg, old_thumb_cache, (decoded_thumbs or {}).get(entry["id"]),
+            )
             if thumb:
                 thumb.pack(side="left", padx=(0, 8))
                 clickable.append(thumb)
@@ -820,15 +804,11 @@ class PopupWindow(customtkinter.CTkToplevel):
                 return label
 
             if decoded is None:
-                img = _read_popup_image(self.db, entry_id, IMAGE_THUMB_SIZE)
-                if img is None:
-                    return None
-            else:
-                img = decoded
+                return None
             try:
-                tk_img = ImageTk.PhotoImage(img)
+                tk_img = ImageTk.PhotoImage(decoded)
             finally:
-                img.close()
+                decoded.close()
 
             label = tk.Label(parent, image=tk_img, bg=bg_color, borderwidth=0)
             self._thumb_cache[entry_id] = tk_img
@@ -965,6 +945,10 @@ class PopupWindow(customtkinter.CTkToplevel):
         if current == self._last_search_text:
             return
         self._last_search_text = current
+        # Invalidate the previous worker immediately, even while the next
+        # request is waiting for the debounce timer.
+        if self._search_pending and (current.strip() or None) != self._search_requested_query:
+            self._search_generation += 1
         if self._search_after_id:
             self.after_cancel(self._search_after_id)
         self._search_after_id = self.after(150, self._do_search)
@@ -988,8 +972,9 @@ class PopupWindow(customtkinter.CTkToplevel):
         self._search_requested_query = query
         self._search_pending = True
         limit = HISTORY_PAGE_SIZE if reset else max(HISTORY_PAGE_SIZE, self._loaded_limit)
+        cached_ids = frozenset(self._thumb_cache)
         with self._search_lock:
-            self._search_job = (generation, query, limit, reset, preserve_scroll)
+            self._search_job = (generation, query, limit, reset, preserve_scroll, cached_ids)
             start_worker = not self._search_worker_running
             if start_worker:
                 self._search_worker_running = True
@@ -1021,16 +1006,19 @@ class PopupWindow(customtkinter.CTkToplevel):
                 if job is None:
                     self._search_worker_running = False
                     return
-            generation, query, limit, reset, preserve_scroll = job
+            generation, query, limit, reset, preserve_scroll, cached_ids = job
             try:
                 page = self.db.search_history_page(limit=limit, search_query=query)
             except Exception:
                 log.exception("History search failed")
                 page = None
-            thumbs = self._decode_page_thumbnails(page)
+            thumbs = self._decode_page_thumbnails(page, generation, cached_ids)
+            if generation != self._search_generation:
+                self._close_dropped_thumbs(thumbs)
+                continue
             self._search_results.put((generation, query, reset, preserve_scroll, page, thumbs))
 
-    def _decode_page_thumbnails(self, page):
+    def _decode_page_thumbnails(self, page, generation, cached_ids):
         """Decode row thumbnails off the UI thread (PIL only, no Tk).
 
         PhotoImage creation stays on the UI thread in _create_thumbnail.
@@ -1041,7 +1029,9 @@ class PopupWindow(customtkinter.CTkToplevel):
         entries, _total = page
         thumbs = {}
         for entry in entries:
-            if entry.get("content_type") != "image":
+            if generation != self._search_generation:
+                break
+            if entry.get("content_type") != "image" or entry["id"] in cached_ids:
                 continue
             thumb = _read_popup_image(self.db, entry["id"], IMAGE_THUMB_SIZE)
             if thumb is not None:
@@ -1075,7 +1065,9 @@ class PopupWindow(customtkinter.CTkToplevel):
 
     def _ensure_current_search(self):
         """Refresh stale rows and cancel the action that targeted their old selection."""
-        if not self._visible:
+        # A clear can hold the database lock and invalidate the displayed rows.
+        # Its completion schedules the fresh search before actions resume.
+        if not self._visible or self._clear_pending:
             return False
         query = self.search_entry.get().strip() or None
         if query != self._search_requested_query and (self._search_pending or query != self._current_search_query):
@@ -1168,6 +1160,8 @@ class PopupWindow(customtkinter.CTkToplevel):
     def _on_item_click(self, entry_id):
         if not self._ensure_current_search():
             return
+        # A newer copy or selection during a slow lookup must win.
+        request = self.paste_engine.begin_request()
         entry = self.db.get_entry(entry_id)
         if not entry:
             return
@@ -1177,30 +1171,31 @@ class PopupWindow(customtkinter.CTkToplevel):
         content_type = entry.get("content_type", "text")
         image_data = entry.get("image_data") if content_type == "image" else None
 
+        args = (entry_id, content, content_type, prev_hwnd, image_data, request)
         self.close()
         if content_type == "image":
             # PNG-to-DIB conversion can be expensive; Tk must not wait for it.
-            self._paste_thread_factory(
-                target=self._start_paste,
-                args=(entry_id, content, content_type, prev_hwnd, image_data),
-                daemon=True,
-            ).start()
+            try:
+                self._paste_thread_factory(target=self._start_paste, args=args, daemon=True).start()
+            except (RuntimeError, OSError):
+                self._notify_paste_result(False)
         else:
-            self._start_paste(entry_id, content, content_type, prev_hwnd, image_data)
+            self._start_paste(*args)
 
-    def _start_paste(self, entry_id, content, content_type, prev_hwnd, image_data):
+    def _start_paste(self, entry_id, content, content_type, prev_hwnd, image_data, request):
         start_result = self.paste_engine.paste(
             content,
             content_type,
             prev_hwnd,
             self.monitor,
             image_data=image_data,
+            request=request,
             on_complete=lambda completion: self._schedule_paste_completion(
                 entry_id,
                 completion,
             ),
         )
-        if not start_result.started:
+        if not start_result.started and start_result.reason != "superseded":
             log.warning(
                 "Paste did not start for entry %s: %s",
                 entry_id,
@@ -1216,12 +1211,12 @@ class PopupWindow(customtkinter.CTkToplevel):
 
     def _notify_paste_result(self, clipboard_set, reason=None):
         if self.on_notice:
-            if not clipboard_set:
-                message = "Could not copy to clipboard"
-            elif reason == "clipboard_changed":
+            if reason == "clipboard_changed":
                 message = "Clipboard changed during paste; automatic paste cancelled"
             elif reason == "clipboard_verification_failed":
                 message = "Automatic paste cancelled because the clipboard could not be verified"
+            elif not clipboard_set:
+                message = "Could not copy to clipboard"
             else:
                 message = "Copied to clipboard; automatic paste cancelled"
             self.on_notice(message)
@@ -1235,7 +1230,7 @@ class PopupWindow(customtkinter.CTkToplevel):
     def _handle_paste_completion(self, entry_id, completion):
         if completion.success:
             self.db.touch_entry(entry_id)
-        else:
+        elif completion.reason != "superseded":
             log.warning(
                 "Paste attempt failed for entry %s: sent %s/%s input events (reason=%s)",
                 entry_id,
@@ -1264,9 +1259,11 @@ class PopupWindow(customtkinter.CTkToplevel):
         self._confirm_clear_action(DELETE_ALL_ACTION)
 
     def _confirm_clear_action(self, action):
-        if self._pending_clear_action == action:
-            if self._clear_pending:
-                return
+        if self._clear_pending or not self._visible:
+            return
+        now = time.monotonic()
+        if self._pending_clear_action == action and now < self._clear_deadline:
+            self._cancel_clear_reset_timer()
             self._clear_pending = True
             self._set_clear_buttons_busy(action)
             try:
@@ -1276,17 +1273,18 @@ class PopupWindow(customtkinter.CTkToplevel):
             except (RuntimeError, OSError):
                 log.exception("Failed to start clear worker, clearing inline")
                 self._run_clear_worker(action)
-                self._on_clear_done()
+            self._on_clear_done()
             return
 
         self._pending_clear_action = action
+        self._clear_deadline = now + 2.0
         self._cancel_clear_reset_timer()
         self._configure_clear_buttons()
         try:
             self._clear_reset_after_id = self.after(2000, self._reset_clear_confirm)
         except Exception:
             log.debug("Failed to schedule clear confirmation reset", exc_info=True)
-            self._clear_reset_after_id = None
+            self._reset_clear_confirm(force=True)
 
     def _set_clear_buttons_busy(self, action):
         label = "Clearing…" if action == CLEAR_UNPINNED_ACTION else "Deleting…"
@@ -1297,24 +1295,24 @@ class PopupWindow(customtkinter.CTkToplevel):
 
     def _run_clear_worker(self, action):
         try:
-            deleted = self._run_clear_action(action)
+            self._run_clear_action(action)
         except Exception:
             log.exception("Clear history action failed")
-            deleted = 0
-        self._clear_results.put((action, deleted))
-        try:
-            self.event_generate("<<ClearDone>>", when="tail")
-        except Exception:
-            log.exception("Failed to signal clear completion")
+            self._clear_results.put(False)
+        else:
+            self._clear_results.put(True)
 
-    def _on_clear_done(self, _event=None):
+    def _on_clear_done(self):
         try:
-            self._clear_results.get_nowait()
+            succeeded = self._clear_results.get_nowait()
         except queue.Empty:
-            # Inline fallback may have handled this event already.
+            if self._clear_pending:
+                self.after(30, self._on_clear_done)
             return
         self._clear_pending = False
         self._reset_clear_confirm(force=True)
+        if not succeeded and self.on_notice:
+            self.on_notice("Could not clear clipboard history")
         if not self._visible:
             return
         if self._search_after_id is not None:
@@ -1342,6 +1340,7 @@ class PopupWindow(customtkinter.CTkToplevel):
         if not force and not self._visible:
             return
         self._pending_clear_action = None
+        self._clear_deadline = 0.0
         self._cancel_clear_reset_timer()
         self._configure_clear_buttons()
 

@@ -8,6 +8,9 @@
 Use the tray's **Show History** action or **Ctrl+Shift+V** to open the popup.
 **Pause recording** skips new captures until you resume or quit. It does not
 remove previous entries. Each start begins with recording enabled.
+Pausing also cancels pending capture retries and invalidates reads in
+progress. An unexpected listener exit appears in the tray status. If the
+hotkey stops responding, choose **Show History** to retry registration.
 
 Windows autostart uses a small `ClipboardHistory.exe` launcher with the app's name
 and clipboard icon, so the entry no longer inherits Python's branding. Enabling
@@ -25,11 +28,16 @@ The popup is created on its first use, keeping Windows sign-in startup lighter. 
 
 While editing a search, `Delete` edits the query; use the row's `Del` action to delete an entry. Search runs outside the popup's UI thread. Actions on old results are blocked until the current search completes; select the desired result after the refresh.
 
+Selecting a newer entry cancels an older pending paste. A clipboard change
+while an image is being prepared cancels that write. Quitting cancels
+pending automatic input.
+
 Popup placement accounts for Windows display scaling and reduces its size when the monitor work area is smaller than the normal window.
 
 At the bottom of the popup, **Clear unpinned** keeps pinned entries.
 **Delete all** includes pins. Press the same button twice within two seconds
 to confirm. The search field does not limit either action.
+Row actions are blocked while the clear operation runs.
 
 ## Privacy and retention
 
@@ -43,7 +51,7 @@ For a shorter retention period or process exclusions, create `%APPDATA%\Clipboar
 
 Use an integer retention of 1–365 days (default 30) and up to 64 exact
 executable names, matched without regard to case. Paths and wildcards are
-invalid. Invalid settings prevent capture at startup. When exclusions are set,
+invalid. Invalid settings, including duplicate JSON keys, prevent capture at startup. When exclusions are set,
 an unknown owner also prevents capture. A shared browser or helper process may
 own the clipboard on behalf of several sources.
 
@@ -51,6 +59,9 @@ Pins do not expire. Unpinning keeps the current timestamp and may trigger
 immediate removal if the 500-entry unpinned limit is exceeded. A successful
 paste refreshes the entry timestamp. Expiration runs at startup and on new
 entries at most once per hour. Clearing history does not securely erase old data.
+Copying the latest item again refreshes its timestamp without creating
+a duplicate. Startup also removes the oldest excess unpinned entries
+if the history exceeds the 500-entry limit.
 
 ## Storage and recovery
 
@@ -81,6 +92,9 @@ backup and inspect the reported state before retrying. Compaction reclaims
 space in the active file. It cannot erase old bytes on the device.
 
 ## Verification and historical measurements
+
+The [December review](audit-2026-12-28.md) covers paste cancellation,
+recovery, search, retention, startup and the limits of automated testing.
 
 Use the [current Windows checks](../CONTRIBUTING.md#checks). The dated reports
 below describe earlier revisions. Run historical comparisons only against a

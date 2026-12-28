@@ -14,6 +14,8 @@ Next steps:
 
 - On a test Windows session, check text, image, and copied-file capture; excluded and unknown-owner clipboard updates; pause recording; paste cancellation notices; and search while copies arrive.
 - Check that consecutive copies still appear once each after Windows reports an already closed clipboard (error 1418). Synthetic tests cover stable, changed and unavailable sequence numbers.
+- On a disposable profile, select a large test image and immediately copy new text, select another entry or quit. Check that the newest copy survives and no delayed keystroke reaches the old window.
+- Check that a late second click on either clear button requires fresh confirmation. Use only a temporary history with synthetic pins.
 - Check popup position and keyboard behavior at multiple display scales and work areas.
 - Verify branded autostart name/icon in a freshly opened Windows Startup apps list and verify sign-in launch. The native launcher test checks metadata, icon extraction, Unicode paths, and no launch in verification mode, but does not replace logon.
 

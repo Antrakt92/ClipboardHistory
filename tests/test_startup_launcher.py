@@ -14,6 +14,28 @@ from app import startup_launcher
 
 
 class StartupLauncherTests(unittest.TestCase):
+    def test_publication_failure_keeps_previous_executable_and_stamp(self):
+        for locked in (".json", ".exe"):
+            with self.subTest(locked=locked), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.dict(os.environ, {"LOCALAPPDATA": directory}):
+                target = startup_launcher.launcher_path()
+                stamp = target.with_suffix(".json")
+                target.parent.mkdir(parents=True)
+                target.write_bytes(b"previous")
+                stamp.write_bytes(b"{}")
+                replace = os.replace
+
+                def publish(source, destination, locked=locked, replace=replace):
+                    if destination.suffix == locked:
+                        raise PermissionError("synthetic busy file")
+                    replace(source, destination)
+
+                with mock.patch.object(startup_launcher.os, "replace", side_effect=publish), \
+                        self.assertRaises(PermissionError):
+                    startup_launcher.ensure_launcher()
+                self.assertEqual(b"previous", target.read_bytes())
+                self.assertEqual(b"{}", stamp.read_bytes())
+
     def test_launcher_status_rejects_missing_and_modified_binary(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "ClipboardHistory.exe"
@@ -38,7 +60,7 @@ class StartupLauncherTests(unittest.TestCase):
             self.assertEqual(win32api.GetFileVersionInfo(launcher, field), "ClipboardHistory")
             version = win32api.GetFileVersionInfo(launcher, "\\")
             self.assertEqual(version["FileVersionMS"], 2 << 16)
-            self.assertEqual(version["FileVersionLS"], 1 << 16)
+            self.assertEqual(version["FileVersionLS"], 2 << 16)
             large, small = win32gui.ExtractIconEx(launcher, 0, 1)
             self.assertTrue(large and small)
             for handle in large + small:

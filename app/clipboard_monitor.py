@@ -160,7 +160,7 @@ class ClipboardMonitor:
         self._retry_index = 0
         self._retry_generation = 0
         self._last_clipboard_warning = 0
-        self._clipboard_read_issue_active = False
+        self._clipboard_read_issue = None
 
     def start(self):
         self._thread.start()
@@ -195,11 +195,8 @@ class ClipboardMonitor:
         # recorded content (or our previous paste), which must NOT be re-read.
         generation, retry_index = self._cancel_clipboard_retry(only_pending=True)
         if retry_index is not None:
-            result = self._read_clipboard_once(expected_generation=generation)
-            if result == CLIPBOARD_READ_BUSY:
-                # The write may also fail to open the clipboard. Retain the
-                # remaining retry budget until the writer actually gets access.
-                self._schedule_clipboard_retry(retry_index, expected_generation=generation)
+            # Retain the remaining retry budget until the writer gets access.
+            self._read_clipboard_generation(generation, retry_index)
 
     def set_ignore_next(self):
         self._cancel_clipboard_retry()
@@ -321,6 +318,9 @@ class ClipboardMonitor:
 
     def _read_clipboard(self):
         generation, _ = self._cancel_clipboard_retry()
+        self._read_clipboard_generation(generation, 0)
+
+    def _read_clipboard_generation(self, generation, retry_index):
         result = self._read_clipboard_once(expected_generation=generation)
         with self._retry_lock:
             if generation != self._retry_generation:
@@ -328,7 +328,7 @@ class ClipboardMonitor:
         if result == CLIPBOARD_READ_OK:
             self._clear_clipboard_read_issue()
         elif result == CLIPBOARD_READ_BUSY:
-            self._schedule_clipboard_retry(0, expected_generation=generation)
+            self._schedule_clipboard_retry(retry_index, expected_generation=generation)
         elif result == CLIPBOARD_READ_SKIPPED:
             pass
         else:
@@ -349,6 +349,13 @@ class ClipboardMonitor:
             file_list = None
             already_closed = False
             try:
+                # OpenClipboard can wait through several retries. A pause or
+                # newer notification during that wait cancels the read itself.
+                with self._retry_lock:
+                    if generation != self._retry_generation:
+                        return CLIPBOARD_READ_SKIPPED
+                if not self._running.is_set() or not self._should_record():
+                    return CLIPBOARD_READ_SKIPPED
                 sequence = user32.GetClipboardSequenceNumber()
                 if not self._allows_history_capture():
                     return CLIPBOARD_READ_OK
@@ -476,18 +483,7 @@ class ClipboardMonitor:
             self._retry_timer = None
         if not self._running.is_set():
             return
-        result = self._read_clipboard_once(expected_generation=generation)
-        with self._retry_lock:
-            if generation != self._retry_generation:
-                return
-        if result == CLIPBOARD_READ_OK:
-            self._clear_clipboard_read_issue()
-        elif result == CLIPBOARD_READ_BUSY:
-            self._schedule_clipboard_retry(retry_index, expected_generation=generation)
-        elif result == CLIPBOARD_READ_SKIPPED:
-            pass
-        else:
-            self._report_clipboard_read_error()
+        self._read_clipboard_generation(generation, retry_index)
 
     def _cancel_clipboard_retry(self, *, only_pending=False):
         with self._retry_lock:
@@ -507,8 +503,8 @@ class ClipboardMonitor:
         if now - self._last_clipboard_warning >= CLIPBOARD_BUSY_LOG_INTERVAL:
             self._last_clipboard_warning = now
             log.warning("Clipboard remained busy after retries; update was skipped")
-        if not self._clipboard_read_issue_active:
-            self._clipboard_read_issue_active = True
+        if self._clipboard_read_issue != CLIPBOARD_READ_BUSY:
+            self._clipboard_read_issue = CLIPBOARD_READ_BUSY
             self._notify_status(
                 CLIPBOARD_READ_KEY,
                 "Clipboard busy",
@@ -520,8 +516,8 @@ class ClipboardMonitor:
         if now - self._last_clipboard_warning >= CLIPBOARD_BUSY_LOG_INTERVAL:
             self._last_clipboard_warning = now
             log.warning("Clipboard read failed with an unexpected error; update was skipped")
-        if not self._clipboard_read_issue_active:
-            self._clipboard_read_issue_active = True
+        if self._clipboard_read_issue != CLIPBOARD_READ_ERROR:
+            self._clipboard_read_issue = CLIPBOARD_READ_ERROR
             self._notify_status(
                 CLIPBOARD_READ_KEY,
                 "Clipboard read failed",
@@ -529,8 +525,8 @@ class ClipboardMonitor:
             )
 
     def _clear_clipboard_read_issue(self):
-        if self._clipboard_read_issue_active:
-            self._clipboard_read_issue_active = False
+        if self._clipboard_read_issue:
+            self._clipboard_read_issue = None
             self._notify_status(CLIPBOARD_READ_KEY)
 
     def _notify_status(self, key, title=None, detail=None, error_code=None):

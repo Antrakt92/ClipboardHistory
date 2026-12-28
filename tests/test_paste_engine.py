@@ -117,6 +117,19 @@ class FakeKernel32:
 
 
 class PasteEngineTests(unittest.TestCase):
+    def test_delayed_worker_does_not_activate_target_after_a_foreign_copy(self):
+        engine = PasteEngine()
+        request = engine.begin_request()
+        user = FakeUser32(send_count=4)
+        user.GetClipboardSequenceNumber = mock.Mock(return_value=53)
+        user.SetForegroundWindow = mock.Mock(return_value=True)
+        seen = []
+        with mock.patch.object(paste_engine, "user32", user), mock.patch.object(paste_engine.time, "sleep"):
+            engine._run_paste_worker(100, seen.append, 52, request)
+        user.SetForegroundWindow.assert_not_called()
+        self.assertEqual(0, user.send_calls)
+        self.assertEqual("clipboard_changed", seen[0].reason)
+
     def setUp(self):
         self.sequence = self.enterContext(mock.patch.object(
             paste_engine.user32, "GetClipboardSequenceNumber", return_value=51,
@@ -371,7 +384,7 @@ class PasteEngineTests(unittest.TestCase):
             with self.subTest(conflict=conflict):
                 user = FakeUser32(send_count=4, is_window=conflict != "invalid_target",
                                   set_foreground=conflict != "focus_denied")
-                samples = [77, 78] if conflict.startswith("late_") else [78]
+                samples = [77, 77, 78] if conflict.startswith("late_") else [77, 78]
                 user.GetClipboardSequenceNumber = mock.Mock(side_effect=samples)
                 if conflict == "late_focus":
                     user.GetForegroundWindow = mock.Mock(side_effect=[100, 200])
@@ -389,7 +402,7 @@ class PasteEngineTests(unittest.TestCase):
                 self.assertEqual(conflict != "invalid_target", completion.target_valid)
 
     def test_zero_sequence_cancels_without_claiming_clipboard_changed(self):
-        for samples in ([0], [77, 0]):
+        for samples in ([0], [77, 0], [77, 77, 0]):
             with self.subTest(samples=samples):
                 user = FakeUser32(send_count=4)
                 user.GetClipboardSequenceNumber = mock.Mock(side_effect=samples)
@@ -692,7 +705,7 @@ class PasteEngineTests(unittest.TestCase):
 
     def test_final_gate_aborts_on_late_clipboard_change(self):
         fake_user32 = FakeUser32(send_count=4)
-        fake_user32.GetClipboardSequenceNumber = mock.Mock(side_effect=[77, 78])
+        fake_user32.GetClipboardSequenceNumber = mock.Mock(side_effect=[77, 77, 78])
         with mock.patch.object(paste_engine, "user32", fake_user32), \
             mock.patch.object(paste_engine.time, "sleep"):
             completion = PasteEngine()._focus_and_press(100, expected_sequence=77)

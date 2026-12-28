@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -62,6 +63,20 @@ def ensure_launcher():
             raise OSError("ClipboardHistory launcher build failed: " + (result.stdout + result.stderr).strip())
         metadata = Path(directory) / stamp.name
         metadata.write_text(json.dumps(dict(inputs, executable=_sha256(output))), encoding="utf-8")
-        os.replace(output, target)
+        # Windows can lock either file independently. Publish the executable
+        # last so a failed stamp update never changes what runs at sign-in.
+        previous = Path(directory) / "previous.json"
+        try:
+            shutil.copyfile(stamp, previous)
+        except FileNotFoundError:
+            previous = None
         os.replace(metadata, stamp)
+        try:
+            os.replace(output, target)
+        except OSError:
+            if previous is None:
+                stamp.unlink(missing_ok=True)
+            else:
+                os.replace(previous, stamp)
+            raise
     return str(target)

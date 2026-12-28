@@ -18,6 +18,24 @@ class FakeKey:
 
 
 class AutostartTests(unittest.TestCase):
+    def test_autostart_rejects_relative_and_nul_terminated_commands(self):
+        python = r"C:\TestProfile\pythonw.exe"
+        script = os.path.abspath("main.pyw")
+        for cmd in (
+            autostart._build_autostart_command(python, "main.pyw"),
+            autostart._build_autostart_command(python, script) + "\0 --extra",
+        ):
+            with self.subTest(command=cmd):
+                self.assertFalse(autostart._expected_autostart_parts(cmd, python, script))
+
+    def test_autostart_recognizes_directory_aliases(self):
+        def resolve(path):
+            return path.replace("c:\\alias", "f:\\apps")
+
+        with mock.patch.object(os.path, "realpath", side_effect=resolve):
+            self.assertTrue(autostart._same_path(r"C:\Alias\main.pyw", r"F:\Apps\main.pyw"))
+            self.assertFalse(autostart._same_path(r"C:\Alias\old.pyw", r"F:\Apps\main.pyw"))
+
     def test_build_command_quotes_paths_and_round_trips(self):
         python_path = r"C:\Program Files\Python\pythonw.exe"
         script_path = r"C:\TestProfile\My App\main.pyw"
@@ -36,7 +54,7 @@ class AutostartTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"USERPROFILE": r"C:\TestProfile"}):
             self.assertTrue(
-                autostart._is_expected_autostart_command(
+                autostart._expected_autostart_parts(
                     command,
                     python_path=expected_python,
                     script_path=expected_script,
@@ -48,28 +66,28 @@ class AutostartTests(unittest.TestCase):
         expected_script = r"C:\App\main.pyw"
 
         self.assertFalse(
-            autostart._is_expected_autostart_command(
+            autostart._expected_autostart_parts(
                 autostart._build_autostart_command(expected_python, r"C:\Other\main.pyw"),
                 python_path=expected_python,
                 script_path=expected_script,
             )
         )
         self.assertFalse(
-            autostart._is_expected_autostart_command(
+            autostart._expected_autostart_parts(
                 autostart._build_autostart_command(r"C:\Other\pythonw.exe", expected_script),
                 python_path=expected_python,
                 script_path=expected_script,
             )
         )
         self.assertFalse(
-            autostart._is_expected_autostart_command(
+            autostart._expected_autostart_parts(
                 autostart._build_autostart_command(expected_python, expected_script) + " --extra",
                 python_path=expected_python,
                 script_path=expected_script,
             )
         )
-        self.assertFalse(autostart._is_expected_autostart_command(""))
-        self.assertFalse(autostart._is_expected_autostart_command(123))
+        self.assertFalse(autostart._expected_autostart_parts(""))
+        self.assertFalse(autostart._expected_autostart_parts(123))
 
     def test_is_autostart_enabled_requires_expected_registry_command(self):
         key = FakeKey()
@@ -91,6 +109,8 @@ class AutostartTests(unittest.TestCase):
             with mock.patch.object(autostart.winreg, "OpenKey", return_value=key), \
                 mock.patch.object(autostart.winreg, "QueryValueEx", return_value=(command, autostart.winreg.REG_SZ)), \
                 mock.patch.object(autostart, "launcher_path", return_value=launcher):
+                self.assertFalse(autostart.is_autostart_enabled())
+                launcher.mkdir()
                 self.assertFalse(autostart.is_autostart_enabled())
 
     def test_orphaned_stamp_with_existing_launcher_reports_enabled(self):
@@ -160,9 +180,9 @@ class AutostartTests(unittest.TestCase):
     def test_branded_command_is_recognized_without_accepting_other_launchers(self):
         launcher = str(autostart.launcher_path())
         command = autostart._build_autostart_command(launcher=launcher)
-        self.assertTrue(autostart._is_expected_autostart_command(command))
-        self.assertFalse(autostart._is_expected_autostart_command(command + " --extra"))
-        self.assertFalse(autostart._is_expected_autostart_command(
+        self.assertTrue(autostart._expected_autostart_parts(command))
+        self.assertFalse(autostart._expected_autostart_parts(command + " --extra"))
+        self.assertFalse(autostart._expected_autostart_parts(
             autostart._build_autostart_command(launcher=r"C:\Other\ClipboardHistory.exe")))
 
     def test_failed_launcher_build_preserves_existing_registry_value(self):

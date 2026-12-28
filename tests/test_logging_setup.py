@@ -9,6 +9,24 @@ from app import logging_setup
 
 
 class LoggingSetupTests(unittest.TestCase):
+    def test_app_handlers_keep_error_codes_but_not_raw_exception_messages(self):
+        stream = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, mock.patch("sys.stderr", stream):
+            path = os.path.join(directory, "synthetic.log")
+            logging_setup.configure_logging(path, console=True, logger=self.logger)
+            try:
+                raise OSError(1, "synthetic decoder detail", None, 1418)
+            except OSError:
+                self.logger.exception("Clipboard operation failed")
+            logging_setup._remove_app_handlers(self.logger)
+            with open(path, encoding="utf-8") as log_file:
+                saved = log_file.read()
+        for result in (saved, stream.getvalue()):
+            self.assertIn("1418", result)
+            self.assertIn("Clipboard operation failed", result)
+            self.assertNotIn("synthetic decoder detail", result)
+            self.assertNotIn(__file__, result)
+
     def setUp(self):
         self.logger = logging.getLogger(self.id())
         self.logger.propagate = False
@@ -79,7 +97,7 @@ class LoggingSetupTests(unittest.TestCase):
     def test_file_handler_failure_falls_back_without_raising(self):
         stream = io.StringIO()
 
-        with mock.patch.object(
+        with mock.patch.object(logging_setup.os, "makedirs"), mock.patch.object(
                 logging_setup,
                 "RotatingFileHandler",
                 side_effect=OSError("cannot open"),
@@ -98,7 +116,7 @@ class LoggingSetupTests(unittest.TestCase):
         self.assertIn("fallback message", stream.getvalue())
 
     def test_null_handler_is_added_when_file_and_console_are_unavailable(self):
-        with mock.patch.object(
+        with mock.patch.object(logging_setup.os, "makedirs"), mock.patch.object(
             logging_setup,
             "RotatingFileHandler",
             side_effect=OSError("cannot open"),

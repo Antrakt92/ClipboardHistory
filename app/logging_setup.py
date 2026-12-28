@@ -1,6 +1,7 @@
 import logging
 import os
 import sys
+from copy import copy
 from logging.handlers import RotatingFileHandler
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -32,8 +33,24 @@ def _mark_app_handler(handler):
     return handler
 
 
-def _make_formatter():
-    return logging.Formatter(LOG_FORMAT, datefmt=DATE_FORMAT)
+class _AppFormatter(logging.Formatter):
+    def format(self, record):
+        # Other handlers can cache an unredacted traceback on the same record.
+        if record.exc_info or record.exc_text:
+            record = copy(record)
+            record.exc_text = None
+        return super().format(record)
+
+    def formatException(self, exc_info):
+        kind, error, trace = exc_info
+        if kind is None:
+            return "No active exception"
+        while trace and trace.tb_next:
+            trace = trace.tb_next
+        location = f" in {trace.tb_frame.f_code.co_name}:{trace.tb_lineno}" if trace else ""
+        code = getattr(error, "winerror", None) or getattr(error, "sqlite_errorcode", None)
+        suffix = f" (code {code})" if isinstance(code, int) else ""
+        return f"{kind.__name__}{location}{suffix}"
 
 
 def _add_handler(logger, handler, level, formatter):
@@ -54,7 +71,7 @@ def configure_logging(
     logger.setLevel(level)
     _remove_app_handlers(logger)
 
-    formatter = _make_formatter()
+    formatter = _AppFormatter(LOG_FORMAT, datefmt=DATE_FORMAT)
     added_handler = False
     file_error = None
 
@@ -81,6 +98,6 @@ def configure_logging(
     if not added_handler:
         _add_handler(logger, logging.NullHandler(), level, formatter)
     elif file_error is not None:
-        logger.warning("Failed to configure file logging at %s: %s", log_path, file_error)
+        logger.warning("Failed to configure file logging", exc_info=file_error)
 
     return logger

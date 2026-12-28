@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import winreg
+from pathlib import PureWindowsPath
 
 from app.config import AUTOSTART_KEY, AUTOSTART_NAME, SCRIPT_PATH
 from app.startup_launcher import ensure_launcher, launcher_is_current, launcher_path
@@ -38,7 +39,7 @@ def _build_autostart_command(python_path=None, script_path=None, launcher=None):
 
 
 def _split_command_line(command):
-    if not isinstance(command, str) or not command.strip():
+    if not isinstance(command, str) or not command.strip() or "\0" in command:
         return None
 
     argc = ctypes.c_int()
@@ -52,26 +53,45 @@ def _split_command_line(command):
 
 
 def _normalized_path(path):
-    return os.path.normcase(os.path.normpath(os.path.abspath(os.path.expandvars(path))))
+    path = os.path.expandvars(path)
+    if not PureWindowsPath(path).is_absolute():
+        return None
+    return os.path.normcase(os.path.normpath(path))
 
 
 def _same_path(left, right):
     if not isinstance(left, str) or not isinstance(right, str):
         return False
-    return _normalized_path(left) == _normalized_path(right)
+    left, right = _normalized_path(left), _normalized_path(right)
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    # A checkout can be opened through a directory junction. Do not probe
+    # arbitrary network shares while rendering the tray menu.
+    if left.startswith("\\\\") or right.startswith("\\\\"):
+        return False
+    if os.path.basename(left) != os.path.basename(right):
+        return False
+    try:
+        return os.path.normcase(os.path.realpath(os.path.dirname(left))) == os.path.normcase(
+            os.path.realpath(os.path.dirname(right))
+        )
+    except (OSError, ValueError):
+        return False
 
 
-def _is_expected_autostart_command(command, python_path=None, script_path=None):
+def _expected_autostart_parts(command, python_path=None, script_path=None):
     parts = _split_command_line(command)
-    if parts is None:
-        return False
-    if len(parts) == 3 and _same_path(parts[0], str(launcher_path())):
-        parts = parts[1:]
-    if len(parts) != 2:
-        return False
+    if not parts or len(parts) not in (2, 3):
+        return None
+    if len(parts) == 3 and not _same_path(parts[0], str(launcher_path())):
+        return None
     expected_python = python_path or _get_pythonw_path()
     script_path = script_path or SCRIPT_PATH
-    return _same_path(parts[0], expected_python) and _same_path(parts[1], script_path)
+    if _same_path(parts[-2], expected_python) and _same_path(parts[-1], script_path):
+        return parts
+    return None
 
 
 def is_autostart_enabled():
@@ -80,16 +100,16 @@ def is_autostart_enabled():
             command, value_type = winreg.QueryValueEx(key, AUTOSTART_NAME)
             if value_type not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
                 return False
-            if not _is_expected_autostart_command(command):
+            parts = _expected_autostart_parts(command)
+            if not parts:
                 return False
-            parts = _split_command_line(command)
             if len(parts) == 3:
                 if launcher_is_current(launcher_path()):
                     return True
                 # Orphaned build stamp, but the entry points at an existing
                 # launcher: Windows will still launch it, so report enabled
                 # rather than pretending autostart is off. Toggling rebuilds.
-                if os.path.exists(launcher_path()):
+                if os.path.isfile(launcher_path()):
                     log.warning("Autostart launcher stamp is missing or stale; entry still active")
                     return True
                 return False

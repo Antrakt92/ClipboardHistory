@@ -13,6 +13,7 @@ Storage, clipboard filtering, search, paste-result handling, popup positioning, 
 Next steps:
 
 - On a test Windows session, check text, image, and copied-file capture; excluded and unknown-owner clipboard updates; pause recording; paste cancellation notices; and search while copies arrive.
+- Check that consecutive copies still appear once each after Windows reports an already closed clipboard (error 1418). Synthetic tests cover stable, changed and unavailable sequence numbers.
 - Check popup position and keyboard behavior at multiple display scales and work areas.
 - Verify branded autostart name/icon in a freshly opened Windows Startup apps list and verify sign-in launch. The native launcher test checks metadata, icon extraction, Unicode paths, and no launch in verification mode, but does not replace logon.
 

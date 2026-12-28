@@ -5,6 +5,8 @@ import threading
 import unittest
 from unittest import mock
 
+import pywintypes
+import winerror
 from PIL import Image
 
 from app import clipboard_monitor
@@ -16,8 +18,15 @@ from app.clipboard_monitor import (
     ClipboardMonitor,
 )
 from app.config import MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_RAW_IMAGE_BYTES
+from app.database import Database
 
 OLD_RAW_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+def setUpModule():
+    sequence = mock.patch.object(clipboard_monitor.user32, "GetClipboardSequenceNumber", return_value=101)
+    sequence.start()
+    unittest.addModuleCleanup(sequence.stop)
 
 
 def make_dib(width, height, color=(32, 96, 160)):
@@ -482,6 +491,92 @@ class ClipboardMonitorStartupTests(unittest.TestCase):
         self.assertEqual([], fake_user32.remove_listener_calls)
         self.assertEqual([], fake_user32.destroy_calls)
         self.assertEqual([("ClipboardHistoryMonitor", 654)], fake_user32.unregister_calls)
+
+
+class ClipboardMonitorCloseTests(unittest.TestCase):
+    def setUp(self):
+        self.store = mock.Mock()
+        self.status = mock.Mock()
+        self.timers = FakeTimerFactory()
+        self.monitor = ClipboardMonitor(self.store, on_status=self.status, timer_factory=self.timers)
+        clipboard = clipboard_monitor.win32clipboard
+        self.enterContext(mock.patch.object(clipboard, "OpenClipboard"))
+        self.close = self.enterContext(mock.patch.object(
+            clipboard, "CloseClipboard",
+            side_effect=pywintypes.error(winerror.ERROR_CLIPBOARD_NOT_OPEN, "CloseClipboard", "synthetic"),
+        ))
+        self.available = self.enterContext(mock.patch.object(
+            clipboard, "IsClipboardFormatAvailable", side_effect=lambda fmt: fmt == clipboard.CF_UNICODETEXT,
+        ))
+        self.get_data = self.enterContext(mock.patch.object(
+            clipboard, "GetClipboardData", return_value="synthetic text",
+        ))
+        self.sequence = self.enterContext(mock.patch.object(
+            clipboard_monitor.user32, "GetClipboardSequenceNumber", return_value=42,
+        ))
+
+    def test_already_closed_after_success_keeps_verified_copy_and_clears_error(self):
+        self.monitor._clipboard_read_issue_active = True
+        self.monitor._wnd_proc(0, clipboard_monitor.WM_CLIPBOARDUPDATE, 0, 0)
+        self.store.assert_called_once_with("synthetic text", "text")
+        self.status.assert_called_once_with(clipboard_monitor.CLIPBOARD_READ_KEY, None, None, None)
+        self.close.assert_called_once_with()
+        self.assertEqual([], self.timers.timers)
+
+    def test_repeated_already_closed_updates_reach_history_once_each(self):
+        db = Database(":memory:")
+        self.addCleanup(db.close)
+        self.monitor.on_new_content = db.add_entry
+        for sequence, text in ((42, "first"), (43, "second"), (44, "third")):
+            self.sequence.return_value = sequence
+            self.get_data.return_value = text
+            self.monitor._read_clipboard()
+        self.assertEqual(["third", "second", "first"], [row["preview"] for row in db.get_history()])
+        self.assertEqual(3, self.close.call_count)
+        self.status.assert_not_called()
+
+    def test_changed_sequence_discards_stale_copy_and_rechecks_policy_on_retry(self):
+        self.sequence.side_effect = [42, 43, 43, 43]
+        self.monitor._read_clipboard()
+        self.store.assert_not_called()
+        self.assertEqual(1, len(self.timers.timers))
+        self.available.side_effect = lambda fmt: fmt == clipboard_monitor.EXCLUDE_HISTORY_FORMAT
+        self.timers.timers[0].callback()
+        self.store.assert_not_called()
+        self.get_data.assert_called_once()
+        self.status.assert_not_called()
+        self.assertEqual(1, len(self.timers.timers))
+
+    def test_unverified_close_retries_are_bounded(self):
+        self.sequence.return_value = 0
+        self.monitor._read_clipboard()
+        for index in range(len(clipboard_monitor.CLIPBOARD_RETRY_DELAYS)):
+            self.assertEqual(index + 1, len(self.timers.timers))
+            self.timers.timers[index].callback()
+        self.assertEqual(len(clipboard_monitor.CLIPBOARD_RETRY_DELAYS), len(self.timers.timers))
+        self.store.assert_not_called()
+        self.assertEqual("Clipboard busy", self.status.call_args.args[1])
+
+    def test_lost_access_during_read_retries_without_accepting_partial_data(self):
+        self.get_data.side_effect = [
+            pywintypes.error(winerror.ERROR_CLIPBOARD_NOT_OPEN, "GetClipboardData", "synthetic"),
+            "synthetic retry",
+        ]
+        self.monitor._read_clipboard()
+        self.store.assert_not_called()
+        self.assertEqual(1, len(self.timers.timers))
+        self.timers.timers[0].callback()
+        self.store.assert_called_once_with("synthetic retry", "text")
+        self.status.assert_not_called()
+
+    def test_other_read_and_close_errors_still_report_failure(self):
+        for failing_call in (self.get_data, self.close):
+            with self.subTest(call=failing_call):
+                failing_call.side_effect = pywintypes.error(winerror.ERROR_ACCESS_DENIED, "synthetic", "denied")
+                with self.assertLogs("app.clipboard_monitor", level="ERROR"):
+                    self.assertEqual(CLIPBOARD_READ_ERROR, self.monitor._read_clipboard_once())
+                failing_call.side_effect = None
+                self.store.assert_not_called()
 
 
 class ClipboardMonitorRetryTests(unittest.TestCase):

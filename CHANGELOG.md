@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.5 — 2026-12-28
+
+### Paste after sign-in
+
+- Fixed a problem that blocked pasting a saved item before the first copy
+  after signing in to Windows. ClipboardHistory now checks that the clipboard
+  is still empty before writing. A newer copy still cancels the paste.
+
 ## 2.0.4 — 2026-12-28
 
 ### Maintenance

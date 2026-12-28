@@ -8,7 +8,9 @@ import struct
 import threading
 import time as _time
 
+import pywintypes
 import win32clipboard
+import winerror
 from PIL import Image
 
 from app.clipboard_access import try_open_clipboard
@@ -347,15 +349,15 @@ class ClipboardMonitor:
             return CLIPBOARD_READ_SKIPPED
         if not self._running.is_set() or not self._should_record():
             return CLIPBOARD_READ_SKIPPED
-        opened = False
         try:
             if not self._try_open_clipboard():
                 return CLIPBOARD_READ_BUSY
-            opened = True
             text_content = None
             raw_dib = None
             file_list = None
+            already_closed = False
             try:
+                sequence = user32.GetClipboardSequenceNumber()
                 if not self._allows_history_capture():
                     return CLIPBOARD_READ_OK
                 if self._excluded_processes:
@@ -382,9 +384,22 @@ class ClipboardMonitor:
                         dib_data = win32clipboard.GetClipboardData(CF_DIB)
                         if self._is_raw_dib_size_allowed(dib_data):
                             raw_dib = bytes(dib_data)
+            except pywintypes.error as exc:
+                if exc.winerror == winerror.ERROR_CLIPBOARD_NOT_OPEN:
+                    return CLIPBOARD_READ_BUSY
+                raise
             finally:
-                if opened:
+                try:
                     win32clipboard.CloseClipboard()
+                except pywintypes.error as exc:
+                    if exc.winerror != winerror.ERROR_CLIPBOARD_NOT_OPEN:
+                        raise
+                    already_closed = True
+
+            # A late 1418 need not discard a completed read. Only trust it if
+            # the privacy checks and copied data still refer to the same update.
+            if already_closed and (not sequence or user32.GetClipboardSequenceNumber() != sequence):
+                return CLIPBOARD_READ_BUSY
 
             # Process outside clipboard lock
             if not self._running.is_set() or not self._should_record():
@@ -496,7 +511,7 @@ class ClipboardMonitor:
             self._notify_status(
                 CLIPBOARD_READ_KEY,
                 "Clipboard busy",
-                "Could not read clipboard because another app kept it open.",
+                "Could not get a stable clipboard read after several attempts.",
             )
 
     def _report_clipboard_read_error(self):

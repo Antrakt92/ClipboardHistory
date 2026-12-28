@@ -20,7 +20,7 @@ class FakeKey:
 class AutostartTests(unittest.TestCase):
     def test_build_command_quotes_paths_and_round_trips(self):
         python_path = r"C:\Program Files\Python\pythonw.exe"
-        script_path = r"C:\Users\Dima\My App\main.pyw"
+        script_path = r"C:\TestProfile\My App\main.pyw"
 
         command = autostart._build_autostart_command(python_path, script_path)
 
@@ -28,13 +28,13 @@ class AutostartTests(unittest.TestCase):
 
     def test_expected_command_accepts_case_separator_and_env_variants(self):
         expected_python = r"C:\Python\pythonw.exe"
-        expected_script = r"C:\Users\Dima\App\main.pyw"
+        expected_script = r"C:\TestProfile\App\main.pyw"
         command = autostart._build_autostart_command(
             r"c:/python/PYTHONW.EXE",
             r"%USERPROFILE%\App\main.pyw",
         )
 
-        with mock.patch.dict(os.environ, {"USERPROFILE": r"C:\Users\Dima"}):
+        with mock.patch.dict(os.environ, {"USERPROFILE": r"C:\TestProfile"}):
             self.assertTrue(
                 autostart._is_expected_autostart_command(
                     command,

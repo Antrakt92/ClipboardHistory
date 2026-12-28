@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.1 — 2026-12-28
+
+- Fixed a problem where new copies could disappear from history and the popup
+  showed **Clipboard read failed**. If Windows reports that the clipboard
+  already closed, Clipboard History keeps a completed read only when it can
+  confirm the contents stayed the same.
+- If access is lost during a read or the copy cannot be verified, the app
+  retries up to three times and checks privacy settings on each attempt.
+
 ## 2.0.0 — 2026-12-12
 
 ### Upgrading

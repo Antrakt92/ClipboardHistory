@@ -12,6 +12,10 @@ Storage, clipboard filtering, search, paste-result handling, popup positioning, 
 
 Next steps:
 
+- After a fresh Windows sign-in, before copying anything, paste a saved
+  item into a disposable editor. Confirm that a newer copy during selection
+  cancels the paste. Synthetic tests cover an empty clipboard at sequence
+  zero, a failed format count, racing copies and post-write verification.
 - On a disposable profile check that the tray recovers once after a backend
   failure, then stops the app if controls remain unavailable. The synthetic
   tests cover failed setup, timeout, stale callbacks and loop exit.

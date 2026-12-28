@@ -135,6 +135,59 @@ class PasteEngineTests(unittest.TestCase):
             paste_engine.user32, "GetClipboardSequenceNumber", return_value=51,
         ))
 
+    def test_first_selection_after_sign_in_can_initialize_an_empty_clipboard(self):
+        self.sequence.return_value = 0
+        worker = mock.Mock()
+        monitor = FakeMonitor()
+        with mock.patch.object(paste_engine, "win32clipboard") as cb, \
+                mock.patch.object(paste_engine, "_count_formats", return_value=0), \
+                mock.patch.object(paste_engine.kernel32, "GlobalSize", return_value=24):
+            cb.SetClipboardText.side_effect = lambda *_: setattr(self.sequence, "return_value", 2)
+            cb.GetClipboardData.return_value = "fixture"
+            result = PasteEngine(worker).paste("fixture", monitor=monitor)
+        self.assertTrue(result.started)
+        self.assertEqual([2], monitor.own_sequences)
+        cb.GetClipboardData.assert_called_once()
+        worker.return_value.start.assert_called_once()
+
+    def test_zero_initial_sequence_does_not_authorize_overwriting_unverified_data(self):
+        for counts, sequences in [
+            ([1], [0]), ([0, 1], [0, 0]), ([0, 0, 1], [0, 0, 0]),
+            ([0], [0, 1]), ([0, 0], [0, 0, 1]),
+        ]:
+            with self.subTest(counts=counts, sequences=sequences), \
+                    mock.patch.object(paste_engine, "win32clipboard") as cb, \
+                    mock.patch.object(paste_engine, "_count_formats", side_effect=counts):
+                self.sequence.side_effect = sequences
+                result = PasteEngine(mock.Mock()).paste("fixture")
+                self.assertFalse(result.started)
+                self.assertFalse(result.clipboard_set)
+                cb.EmptyClipboard.assert_not_called()
+
+    def test_format_count_failure_is_not_an_empty_clipboard(self):
+        def unavailable():
+            paste_engine.ctypes.set_last_error(5)
+            return 0
+
+        self.sequence.return_value = 0
+        with mock.patch.object(paste_engine, "win32clipboard") as cb, \
+                mock.patch.object(paste_engine, "_count_formats", side_effect=unavailable):
+            result = PasteEngine(mock.Mock()).paste("fixture")
+        self.assertEqual("clipboard_verification_failed", result.reason)
+        cb.EmptyClipboard.assert_not_called()
+
+    def test_first_write_still_requires_verified_nonzero_sequence_before_input(self):
+        self.sequence.return_value = 0
+        worker = mock.Mock()
+        with mock.patch.object(paste_engine, "win32clipboard") as cb, \
+                mock.patch.object(paste_engine, "_count_formats", return_value=0), \
+                mock.patch.object(paste_engine.kernel32, "GlobalSize", return_value=24):
+            cb.GetClipboardData.return_value = "fixture"
+            result = PasteEngine(worker).paste("fixture")
+        self.assertTrue(result.clipboard_set)
+        self.assertEqual("clipboard_verification_failed", result.reason)
+        worker.assert_not_called()
+
     def test_copy_during_conversion_is_not_suppressed_or_overwritten(self):
         monitor = FakeMonitor()
         engine = PasteEngine(thread_factory=mock.Mock())

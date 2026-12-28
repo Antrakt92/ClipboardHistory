@@ -14,6 +14,9 @@ from app.clipboard_access import try_open_clipboard
 from app.stored_image import load_stored_png
 
 user32 = ctypes.windll.user32
+_count_formats = ctypes.WinDLL("user32", use_last_error=True).CountClipboardFormats
+_count_formats.argtypes = []
+_count_formats.restype = ctypes.c_int
 kernel32 = ctypes.windll.kernel32
 
 # Fix prototypes for x64 safety (default restype c_int truncates pointer-sized HWND)
@@ -49,10 +52,17 @@ INPUT_KEYBOARD = 1
 CLIPBOARD_ALLOCATION_SLACK = 64 * 1024
 
 
+def _confirmed_empty():
+    # CountClipboardFormats returns zero for both failure and an empty clipboard.
+    ctypes.set_last_error(0)
+    return _count_formats() == 0 and ctypes.get_last_error() == 0
+
+
 @dataclass(frozen=True, eq=False)
 class PasteRequest:
     # Each selection has its own identity, even with an unchanged clipboard.
     sequence: int
+    initially_empty: bool = False
 
 
 @dataclass(frozen=True)
@@ -145,7 +155,8 @@ class PasteEngine:
     def begin_request(self):
         """Reserve the selection on the UI thread, before an image worker starts."""
         with self._request_lock:
-            request = PasteRequest(user32.GetClipboardSequenceNumber() if not self._stopped else 0)
+            sequence = user32.GetClipboardSequenceNumber() if not self._stopped else 0
+            request = PasteRequest(sequence, not self._stopped and not sequence and _confirmed_empty())
             if not self._stopped:
                 self._current_request = request
             return request
@@ -371,13 +382,24 @@ class PasteEngine:
             return ClipboardWriteResult(False)
         return self._write_clipboard(dib_data, win32clipboard.CF_DIB, request, monitor)
 
+    def _before_write_cancel_reason(self, request):
+        # A fresh Windows session may have no sequence until its first copy.
+        # Recheck under OpenClipboard too. Never relax verification after writing.
+        if not request.sequence and request.initially_empty:
+            if user32.GetClipboardSequenceNumber():
+                return "clipboard_changed"
+            if _confirmed_empty():
+                return None
+            return "clipboard_verification_failed"
+        return self._clipboard_cancel_reason(request.sequence)
+
     def _write_clipboard(self, data, content_format, request, monitor):
         # Serialize suppression through readback, without blocking a new selection
         # while older image data is still being decoded.
         with self._write_lock:
             if self._superseded(request):
                 return ClipboardWriteResult(False, reason="superseded")
-            reason = self._clipboard_cancel_reason(request.sequence)
+            reason = self._before_write_cancel_reason(request)
             if reason:
                 return ClipboardWriteResult(False, reason=reason)
             if monitor:
@@ -391,7 +413,7 @@ class PasteEngine:
                     with self._request_lock:
                         if self._superseded(request):
                             return ClipboardWriteResult(False, reason="superseded")
-                        reason = self._clipboard_cancel_reason(request.sequence)
+                        reason = self._before_write_cancel_reason(request)
                         if reason:
                             return ClipboardWriteResult(False, reason=reason)
                         if monitor:

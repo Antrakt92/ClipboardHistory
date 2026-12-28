@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from PIL import Image
@@ -106,6 +107,40 @@ class TrayIconStatusTests(unittest.TestCase):
                 self.assertIsNotNone(tray.icon)
                 tray.stop()
                 self.assertIsNone(tray.icon)
+
+    def test_invalid_icon_falls_back_in_memory_on_read_only_install(self):
+        tray = self.make_tray()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "icon.png"
+            path.write_bytes(b"synthetic invalid image")
+            with mock.patch.object(tray_icon_module, "ICON_PATH", path), \
+                    mock.patch("app.create_icon.create_icon", side_effect=PermissionError) as create, \
+                    mock.patch.object(tray_icon_module.pystray, "Icon") as factory, \
+                    mock.patch("threading.Thread"):
+                tray.start()
+                create.assert_not_called()
+                self.assertEqual(b"synthetic invalid image", path.read_bytes())
+                self.assertEqual((64, 64), factory.call_args.kwargs["icon"].size)
+                tray.stop()
+
+    def test_tray_worker_reports_failure_and_ignores_stopped_icon(self):
+        for reason in ("exception", "unexpected return", "setup", "stopped"):
+            with self.subTest(reason=reason):
+                tray = self.make_tray()
+                tray.on_lost = mock.Mock()
+                icon = tray.icon = mock.Mock()
+                if reason == "exception":
+                    icon.run.side_effect = RuntimeError("synthetic run error")
+                elif reason == "setup":
+                    type(icon).visible = mock.PropertyMock(side_effect=RuntimeError("synthetic setup error"))
+                    icon.run.side_effect = lambda setup, icon=icon: setup(icon)
+                elif reason == "stopped":
+                    icon.run.side_effect = lambda setup, tray=tray: tray.stop()
+                tray._run(icon)
+                if reason == "stopped":
+                    tray.on_lost.assert_not_called()
+                else:
+                    tray.on_lost.assert_called_once_with(icon)
 
     def test_notify_backend_error_logs_warning_without_raising(self):
         tray = self.make_tray()

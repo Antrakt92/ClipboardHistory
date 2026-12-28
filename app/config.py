@@ -56,7 +56,7 @@ def check_new_db_sidecars(db_path):
 def _is_executable_name(name):
     if not isinstance(name, str) or name != name.strip() or not name.casefold().endswith(".exe"):
         return False
-    if any(ord(char) < 32 or char in '<>:"/\\|?*' for char in name):
+    if any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF or char in '<>:"/\\|?*' for char in name):
         return False
     # Windows reserves these device names even with an extension.
     stem = name.partition(".")[0].rstrip(" ").casefold()
@@ -124,7 +124,7 @@ def migrate_legacy_db(old_db=_OLD_DB, db_path=DB_PATH):
     try:
         if db_file_exists(db_path):
             return
-        if not db_file_exists(old_db):
+        if not db_file_exists(old_db) or not os.path.getsize(old_db):
             check_new_db_sidecars(old_db)
             return
         destination_dir = os.path.dirname(os.path.abspath(db_path))

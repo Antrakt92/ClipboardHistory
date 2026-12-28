@@ -34,13 +34,11 @@ from app.autostart import is_autostart_enabled, toggle_autostart
 from app.clipboard_monitor import ClipboardMonitor
 from app.config import (
     DB_PATH,
-    ICON_PATH,
     LOG_PATH,
     ensure_data_dir,
     load_privacy_settings,
     migrate_legacy_db,
 )
-from app.create_icon import create_icon
 from app.database import Database
 from app.hotkey_manager import HotkeyManager
 from app.logging_setup import configure_logging
@@ -63,12 +61,12 @@ class ClipboardHistoryApp:
         self.status_store = RuntimeStatusStore()
         self.recording_state = RecordingState()
 
-        if not os.path.exists(ICON_PATH):
-            create_icon()
-
         self.root = tk.Tk()
         self.root.withdraw()
         self._ui_running = False
+        self._stopped = False
+        self._tray_retried = False
+        self._lost_icon = None
 
         self.db = None
         self.monitor = None
@@ -112,6 +110,7 @@ class ClipboardHistoryApp:
                 on_show_popup=lambda: self._show_popup_from_tray(),
                 on_toggle_autostart=lambda: toggle_autostart(),
                 on_quit=self._request_quit,
+                on_lost=self._on_tray_lost,
                 is_autostart_enabled=is_autostart_enabled,
                 on_toggle_recording_pause=self._toggle_recording_pause,
                 is_recording_paused=self.recording_state.is_paused,
@@ -122,7 +121,7 @@ class ClipboardHistoryApp:
             log.info("Clipboard History Manager started")
         except Exception:
             log.exception("Failed to initialize, cleaning up")
-            self._stop_components()
+            self._shutdown()
             raise
 
     def _on_clipboard_change(self, content, content_type):
@@ -242,6 +241,32 @@ class ClipboardHistoryApp:
     def _request_quit(self):
         self._schedule_ui_callback(self.quit)
 
+    def _on_tray_lost(self, icon):
+        if icon is self.tray.icon:
+            self._lost_icon = icon
+            self._schedule_ui_callback(self._recover_tray, icon)
+
+    def _check_tray(self, icon):
+        if self._ui_running and self.tray.icon is icon and not icon.visible:
+            self._recover_tray(icon)
+
+    def _recover_tray(self, icon):
+        if not self._ui_running or self.tray.icon is not icon:
+            return
+        if not self._tray_retried:
+            self._tray_retried = True
+            self._lost_icon = None
+            log.warning("Tray unavailable, restarting once")
+            try:
+                self.tray.stop()
+                self.tray.start()
+                self.root.after(10000, self._check_tray, self.tray.icon)
+                return
+            except Exception:
+                log.exception("Tray restart failed")
+        log.error("Stopping because tray controls are unavailable")
+        self.quit()
+
     def show_popup(self, prev_hwnd=None):
         if self.popup is None:
             # Defer the themed UI import and widgets until history is requested.
@@ -268,7 +293,10 @@ class ClipboardHistoryApp:
 
     def _stop_components(self):
         """Stop all started components safely (used by quit and init-failure cleanup)."""
-        self.paste_engine.stop()
+        try:
+            self.paste_engine.stop()
+        except Exception:
+            log.exception("Failed to stop paste engine during shutdown")
         if self.monitor:
             try:
                 self.monitor.stop()
@@ -290,13 +318,19 @@ class ClipboardHistoryApp:
             except Exception:
                 log.exception("Failed to stop db during shutdown")
 
-    def quit(self):
+    def _shutdown(self):
+        if self._stopped:
+            return
+        self._stopped = True
         log.info("Shutting down...")
         self._ui_running = False
         self._stop_components()
         global _single_instance_handle
         release_single_instance(_single_instance_handle)
         _single_instance_handle = None
+
+    def quit(self):
+        self._shutdown()
         self.root.quit()
 
     def run(self):
@@ -305,9 +339,14 @@ class ClipboardHistoryApp:
             self.root.mainloop()
         finally:
             self._ui_running = False
+            self._shutdown()
 
     def _start_ui_dispatch(self):
         self._ui_running = True
+        if self._lost_icon is not None:
+            self._recover_tray(self._lost_icon)
+        else:
+            self.root.after(10000, self._check_tray, self.tray.icon)
         self._refresh_status_ui()
 
 

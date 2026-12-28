@@ -249,7 +249,10 @@ class PasteEngine:
         focus_error = None
         modifiers_released = False
 
-        if target_valid and not self._superseded(request):
+        # A queued worker can start after another app has copied something.
+        # Avoid stealing focus when the paste is already cancelled.
+        before_focus = self._clipboard_cancel_reason(expected_sequence)
+        if target_valid and not before_focus and not self._superseded(request):
             focus_attempted = True
             result = user32.SetForegroundWindow(target_hwnd)
             focus_succeeded = bool(result)
@@ -280,7 +283,7 @@ class PasteEngine:
 
         # Even if focus was lost, do not tell the user their copy is available
         # for manual paste when its sequence no longer matches or cannot be read.
-        reason = self._clipboard_cancel_reason(expected_sequence) or reason
+        reason = before_focus or self._clipboard_cancel_reason(expected_sequence) or reason
         if reason is None:
             # Recheck all three immediately before injection. Never release user-held keys.
             if any(user32.GetAsyncKeyState(key) & 0x8000 for key in MODIFIER_KEYS):

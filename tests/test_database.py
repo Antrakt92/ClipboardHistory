@@ -60,6 +60,51 @@ def insert_text_entry(db, content, pinned=0, timestamp=None):
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_empty_database_cannot_consume_recovery_sidecars(self):
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "history.db"
+                path.touch()
+                sidecar = Path(str(path) + suffix)
+                sidecar.write_bytes(b"synthetic recovery")
+                with self.assertRaisesRegex(sqlite3.OperationalError, "sidecar"), closing(Database(path)):
+                    pass
+                self.assertEqual(b"", path.read_bytes())
+                self.assertEqual(b"synthetic recovery", sidecar.read_bytes())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "empty.db"
+            path.touch()
+            with closing(Database(path)) as db:
+                self.assertTrue(db.add_entry("first"))
+
+    def test_invalid_unicode_or_embedded_nul_never_records_a_partial_copy(self):
+        with closing(Database(":memory:")) as db:
+            for kind in ("text", "file_paths"):
+                for content in ("head\0tail", "a\ud800b", "x" * 70000 + "\udcff"):
+                    with self.subTest(kind=kind, size=len(content)):
+                        self.assertFalse(db.add_entry(content, kind))
+            self.assertEqual(0, db.get_history_count())
+            valid = "a\U0001f600e\u0301"
+            self.assertTrue(db.add_entry(valid))
+            self.assertEqual(valid, db.get_entry(db.get_history()[0]["id"])["content"])
+
+    def test_invalid_unicode_query_never_exposes_unfiltered_rows(self):
+        with closing(Database(":memory:")) as db:
+            db.add_entry("test")
+            for query in ("\ud800", "\udfff", "a\0b"):
+                self.assertEqual(([], 0), db.search_history_page(search_query=query))
+                self.assertEqual([], db.get_history(search_query=query))
+                self.assertEqual(0, db.get_history_count(query))
+
+    def test_leading_whitespace_does_not_create_blank_previews(self):
+        with closing(Database(":memory:")) as db:
+            self.assertFalse(db.add_entry(" " * MAX_CONTENT_LENGTH + "outside prefix"))
+            text = " \t" * 210 + "fixture"
+            self.assertTrue(db.add_entry(text))
+            row = db.get_history()[0]
+            self.assertEqual("fixture", row["preview"])
+            self.assertEqual(text, db.get_entry(row["id"])["content"])
+
     def test_startup_error_closes_connection_before_propagating(self):
         with (
             closing(sqlite3.connect(":memory:")) as connection,

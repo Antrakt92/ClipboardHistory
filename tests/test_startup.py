@@ -89,11 +89,75 @@ class ApplicationStartupTests(unittest.TestCase):
             states.append(app._ui_running)
 
         app.root.mainloop.side_effect = mainloop
+        app.tray = mock.Mock()
+        app._lost_icon = None
+        app._shutdown = mock.Mock()
         app.run()
 
         self.assertEqual([False, True], states)
         self.assertFalse(app._ui_running)
         app._refresh_status_ui.assert_called_once_with()
+
+    def test_mainloop_exit_always_stops_services_and_releases_mutex_once(self):
+        for mode in ("return", "raise", "quit", "paste failure"):
+            with self.subTest(mode=mode):
+                app = self.app_class.__new__(self.app_class)
+                app._stopped = False
+                app.root = mock.Mock()
+                app.paste_engine, app.monitor, app.hotkey, app.tray, app.db = (mock.Mock() for _ in range(5))
+                if mode == "quit":
+                    app.root.mainloop.side_effect = app.quit
+                elif mode == "raise":
+                    app.root.mainloop.side_effect = RuntimeError("synthetic loop error")
+                elif mode == "paste failure":
+                    app.paste_engine.stop.side_effect = RuntimeError("synthetic paste error")
+                release = mock.Mock()
+                with mock.patch.dict(self.namespace, {"release_single_instance": release}):
+                    if mode == "raise":
+                        with self.assertRaisesRegex(RuntimeError, "synthetic loop error"):
+                            app.run()
+                    else:
+                        app.run()
+                for worker in (app.paste_engine, app.monitor, app.hotkey, app.tray):
+                    worker.stop.assert_called_once_with()
+                app.db.close.assert_called_once_with()
+                release.assert_called_once_with(123)
+                self.assertFalse(app._ui_running)
+
+    def test_tray_failure_before_dispatch_retries_once_then_quits(self):
+        app = self.app_class.__new__(self.app_class)
+        app._ui_running = False
+        app._tray_retried = False
+        app.root, app.tray, app.quit, app._refresh_status_ui = (mock.Mock() for _ in range(4))
+        old, new = object(), object()
+        app.tray.icon = old
+        app.tray.start.side_effect = lambda: setattr(app.tray, "icon", new)
+        app._on_tray_lost(old)
+        app.root.after.assert_not_called()
+        app._start_ui_dispatch()
+        app.tray.stop.assert_called_once()
+        app.tray.start.assert_called_once()
+        app._on_tray_lost(new)
+        app.root.after.call_args.args[1]()
+        app.quit.assert_called_once()
+        app.tray.start.assert_called_once()
+
+    def test_tray_timeout_ignores_replaced_or_visible_icons_and_stops_on_restart_error(self):
+        app = self.app_class.__new__(self.app_class)
+        app._ui_running = True
+        app._tray_retried = False
+        app.tray, app.quit = mock.Mock(), mock.Mock()
+        icon = app.tray.icon
+        icon.visible = True
+        app._check_tray(mock.Mock(visible=False))
+        app._check_tray(icon)
+        app.tray.stop.assert_not_called()
+        icon.visible = False
+        app.tray.start.side_effect = RuntimeError("synthetic backend error")
+        app._check_tray(icon)
+        app.tray.stop.assert_called_once()
+        app.tray.start.assert_called_once()
+        app.quit.assert_called_once()
 
     def test_status_callback_before_mainloop_does_not_call_tk(self):
         app = self.app_class.__new__(self.app_class)
@@ -142,7 +206,7 @@ class ApplicationStartupTests(unittest.TestCase):
     def test_startup_does_not_construct_popup(self):
         root = mock.Mock()
         replacements = {name: mock.Mock() for name in (
-            "ensure_data_dir", "configure_logging", "migrate_legacy_db", "create_icon",
+            "ensure_data_dir", "configure_logging", "migrate_legacy_db",
             "Database", "ClipboardMonitor", "HotkeyManager", "TrayIcon",
         )}
         replacements["load_privacy_settings"] = mock.Mock(return_value={
@@ -168,7 +232,7 @@ class ApplicationStartupTests(unittest.TestCase):
 
     def test_startup_timeout_stops_worker_until_a_tray_retry(self):
         services = {name: mock.Mock() for name in (
-            "ensure_data_dir", "configure_logging", "migrate_legacy_db", "create_icon",
+            "ensure_data_dir", "configure_logging", "migrate_legacy_db",
             "Database", "ClipboardMonitor", "HotkeyManager", "TrayIcon",
         )}
         services["load_privacy_settings"] = mock.Mock(return_value={

@@ -59,6 +59,18 @@ def make_indexed_dib(header_size, bits, compression):
 
 
 class ClipboardMonitorImageTests(unittest.TestCase):
+    def test_delayed_open_cancelled_by_pause_never_fetches_the_payload(self):
+        monitor = ClipboardMonitor(mock.Mock())
+        with mock.patch.object(clipboard_monitor, "win32clipboard") as cb:
+            cb.OpenClipboard.side_effect = monitor.cancel_pending_read
+            cb.CF_UNICODETEXT = 13
+            cb.IsClipboardFormatAvailable.side_effect = lambda fmt: fmt == 13
+            cb.GetClipboardData.return_value = "synthetic"
+            self.assertEqual(CLIPBOARD_READ_SKIPPED, monitor._read_clipboard_once())
+            cb.CloseClipboard.assert_called_once()
+            cb.GetClipboardData.assert_not_called()
+        monitor.on_new_content.assert_not_called()
+
     def test_file_drop_is_tagged_as_text_paths_for_clear_popup_label(self):
         callback = mock.Mock()
         monitor = ClipboardMonitor(callback)
@@ -161,7 +173,7 @@ class ClipboardMonitorImageTests(unittest.TestCase):
 
     def test_pause_during_read_skips_image_conversion_and_storage(self):
         callback = mock.Mock()
-        monitor = ClipboardMonitor(callback, should_record=mock.Mock(side_effect=[True, False]))
+        monitor = ClipboardMonitor(callback, should_record=mock.Mock(side_effect=[True, True, False]))
         with mock.patch.object(clipboard_monitor.win32clipboard, "OpenClipboard"), \
             mock.patch.object(clipboard_monitor.win32clipboard, "CloseClipboard"), \
             mock.patch.object(clipboard_monitor.win32clipboard, "IsClipboardFormatAvailable", side_effect=[False, False, False, False, True]), \
@@ -189,11 +201,11 @@ class ClipboardMonitorImageTests(unittest.TestCase):
             on_status=lambda *args: statuses.append(args),
             should_record=lambda: False,
         )
-        monitor._clipboard_read_issue_active = True
+        monitor._clipboard_read_issue = CLIPBOARD_READ_ERROR
 
         monitor._read_clipboard()
 
-        self.assertTrue(monitor._clipboard_read_issue_active)
+        self.assertTrue(monitor._clipboard_read_issue)
         self.assertEqual([], statuses)
 
     def test_stored_png_cap_is_12_mib(self):
@@ -548,7 +560,7 @@ class ClipboardMonitorCloseTests(unittest.TestCase):
         ))
 
     def test_already_closed_after_success_keeps_verified_copy_and_clears_error(self):
-        self.monitor._clipboard_read_issue_active = True
+        self.monitor._clipboard_read_issue = CLIPBOARD_READ_ERROR
         self.monitor._wnd_proc(0, clipboard_monitor.WM_CLIPBOARDUPDATE, 0, 0)
         self.store.assert_called_once_with("synthetic text", "text")
         self.status.assert_called_once_with(clipboard_monitor.CLIPBOARD_READ_KEY, None, None, None)
@@ -612,6 +624,25 @@ class ClipboardMonitorCloseTests(unittest.TestCase):
 
 
 class ClipboardMonitorRetryTests(unittest.TestCase):
+    def test_delayed_retries_replace_stale_status_when_failure_changes(self):
+        timers = FakeTimerFactory()
+        status = mock.Mock()
+        busy = [CLIPBOARD_READ_BUSY] * (len(clipboard_monitor.CLIPBOARD_RETRY_DELAYS) + 1)
+        monitor = RetryMonitor(
+            [CLIPBOARD_READ_ERROR, *busy, CLIPBOARD_READ_ERROR, CLIPBOARD_READ_OK],
+            timer_factory=timers, on_status=status,
+        )
+        monitor._read_clipboard()
+        monitor._read_clipboard()
+        for index in range(len(clipboard_monitor.CLIPBOARD_RETRY_DELAYS)):
+            timers.timers[index].callback()
+        monitor._read_clipboard()
+        monitor._read_clipboard()
+        self.assertEqual(
+            ["Clipboard read failed", "Clipboard busy", "Clipboard read failed", None],
+            [call.args[1] for call in status.call_args_list],
+        )
+
     def test_failed_timer_start_releases_slot_before_reporting(self):
         broken = mock.Mock()
         broken.start.side_effect = RuntimeError("no worker")
@@ -720,12 +751,12 @@ class ClipboardMonitorRetryTests(unittest.TestCase):
             [CLIPBOARD_READ_OK],
             on_status=lambda *args: statuses.append(args),
         )
-        monitor._clipboard_read_issue_active = True
+        monitor._clipboard_read_issue = CLIPBOARD_READ_ERROR
 
         monitor._read_clipboard()
 
         self.assertEqual([(clipboard_monitor.CLIPBOARD_READ_KEY, None, None, None)], statuses)
-        self.assertFalse(monitor._clipboard_read_issue_active)
+        self.assertFalse(monitor._clipboard_read_issue)
 
     def test_error_read_activates_clipboard_issue(self):
         statuses = []
@@ -736,7 +767,7 @@ class ClipboardMonitorRetryTests(unittest.TestCase):
 
         monitor._read_clipboard()
 
-        self.assertTrue(monitor._clipboard_read_issue_active)
+        self.assertTrue(monitor._clipboard_read_issue)
         self.assertEqual(1, len(statuses))
         self.assertEqual(clipboard_monitor.CLIPBOARD_READ_KEY, statuses[0][0])
         self.assertEqual("Clipboard read failed", statuses[0][1])
@@ -753,7 +784,7 @@ class ClipboardMonitorRetryTests(unittest.TestCase):
         monitor._read_clipboard()
         timer_factory.timers[0].callback()
 
-        self.assertTrue(monitor._clipboard_read_issue_active)
+        self.assertTrue(monitor._clipboard_read_issue)
         self.assertEqual(1, len(statuses))
         self.assertEqual(clipboard_monitor.CLIPBOARD_READ_KEY, statuses[0][0])
         self.assertEqual("Clipboard read failed", statuses[0][1])
@@ -793,14 +824,14 @@ class ClipboardMonitorRetryTests(unittest.TestCase):
             on_status=lambda *args: statuses.append(args),
             timer_factory=timer_factory,
         )
-        monitor._clipboard_read_issue_active = True
+        monitor._clipboard_read_issue = CLIPBOARD_READ_ERROR
 
         monitor._read_clipboard()
         timer_factory.timers[0].callback()
 
         self.assertEqual(2, monitor.read_calls)
         self.assertEqual([(clipboard_monitor.CLIPBOARD_READ_KEY, None, None, None)], statuses)
-        self.assertFalse(monitor._clipboard_read_issue_active)
+        self.assertFalse(monitor._clipboard_read_issue)
         self.assertEqual(1, len(timer_factory.timers))
 
     def test_exhausted_retries_set_issue_once_and_throttle_logs(self):
@@ -922,6 +953,37 @@ class ClipboardMonitorOwnSequenceTests(unittest.TestCase):
 
 class ClipboardMonitorPrePasteReadTests(unittest.TestCase):
     """prepare_write must rescue a retry-pending foreign copy."""
+
+    def test_rescue_updates_read_status_on_success_and_error(self):
+        status = mock.Mock()
+        monitor = RetryMonitor(
+            [CLIPBOARD_READ_ERROR, CLIPBOARD_READ_BUSY, CLIPBOARD_READ_OK,
+             CLIPBOARD_READ_BUSY, CLIPBOARD_READ_ERROR],
+            timer_factory=FakeTimerFactory(), on_status=status,
+        )
+        monitor._read_clipboard()
+        monitor._read_clipboard()
+        monitor.prepare_write()
+        monitor._read_clipboard()
+        monitor.prepare_write()
+        self.assertEqual(
+            ["Clipboard read failed", None, "Clipboard read failed"],
+            [call.args[1] for call in status.call_args_list],
+        )
+
+    def test_rescue_success_cannot_clear_a_newer_error(self):
+        status = mock.Mock()
+        monitor = ClipboardMonitor(mock.Mock(), timer_factory=FakeTimerFactory(), on_status=status)
+        monitor._schedule_clipboard_retry(0)
+
+        def finish_after_new_update(expected_generation):
+            with mock.patch.object(monitor, "_read_clipboard_once", return_value=CLIPBOARD_READ_ERROR):
+                monitor._read_clipboard()
+            return CLIPBOARD_READ_OK
+
+        with mock.patch.object(monitor, "_read_clipboard_once", side_effect=finish_after_new_update):
+            monitor.prepare_write()
+        self.assertEqual(["Clipboard read failed"], [call.args[1] for call in status.call_args_list])
 
     def make_monitor(self, captured, busy_opens=3):
         opens = []

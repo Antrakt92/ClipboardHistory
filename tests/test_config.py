@@ -20,6 +20,18 @@ def make_legacy_database(path):
 
 
 class LegacyMigrationTests(unittest.TestCase):
+    def test_empty_legacy_file_with_recovery_sidecar_cannot_publish_empty_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "legacy.db"
+            source.touch()
+            sidecar = Path(str(source) + "-wal")
+            sidecar.write_bytes(b"synthetic recovery")
+            destination = Path(directory) / "history.db"
+            with self.assertLogs("app.config", level="ERROR"), self.assertRaisesRegex(sqlite3.OperationalError, "sidecar"):
+                migrate_legacy_db(source, destination)
+            self.assertFalse(destination.exists())
+            self.assertEqual(b"synthetic recovery", sidecar.read_bytes())
+
     def test_missing_legacy_main_with_recovery_files_stops_first_launch_only(self):
         for suffix in ("-wal", "-shm", "-journal"):
             with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
@@ -236,6 +248,16 @@ class LegacyMigrationTests(unittest.TestCase):
 
 
 class PrivacySettingsTests(unittest.TestCase):
+    def test_exclusion_names_require_valid_unicode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "privacy.json"
+            path.write_text(json.dumps({"excluded_processes": ["bad\ud800.exe"]}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_privacy_settings(path)
+            valid = "test\U0001f600.exe"
+            path.write_text(json.dumps({"excluded_processes": [valid]}), encoding="utf-8")
+            self.assertEqual((valid,), load_privacy_settings(path)["excluded_processes"])
+
     def test_duplicate_keys_cannot_silently_replace_privacy_policy(self):
         for raw in (
             '{"excluded_processes":["private.exe"],"excluded_processes":[]}',

@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.0.3 — 2026-12-28
+
+### History and recovery
+
+- Startup preserves SQLite recovery files beside a zero-byte history database,
+  including during migration. Keep the files together if startup stops.
+- Long copies use less temporary memory for deduplication. Previews skip
+  leading whitespace. Copies with invalid Unicode, embedded NUL or a blank
+  stored prefix are skipped.
+
+### Search and clipboard
+
+- Search now follows edits made without a key release. Small wheel movements
+  accumulate, and failed row operations leave the window open with a notice.
+- Pausing while the clipboard is busy cancels the pending read. The status
+  follows changes between busy, failed and successful reads, including a
+  final retry before a paste.
+- A delayed paste checks for a newer copy before it tries to activate the
+  destination window.
+
+### Startup and shutdown
+
+- Missing or damaged tray artwork falls back to an in-memory icon. If the
+  tray fails, the app retries once and then exits if controls remain unavailable.
+- An unexpected exit from the window loop now stops background services,
+  closes history and releases the single-instance lock.
+
 ## 2.0.2 — 2026-12-28
 
 ### Capture and paste

@@ -6,6 +6,7 @@ current code. Never touches the real database or clipboard.
 """
 import argparse
 import json
+import shutil
 import sqlite3
 import statistics
 import subprocess
@@ -44,6 +45,8 @@ CHUNKS = (
 
 
 def build_fixture(path, rows, chars_per_row, database_class):
+    from app.config import MAX_HISTORY_SIZE
+
     body = "".join(CHUNKS)
     repeats = chars_per_row // len(body) + 1
     texts = [(body * repeats)[:chars_per_row] + f" row-{number}" for number in range(rows)]
@@ -52,9 +55,11 @@ def build_fixture(path, rows, chars_per_row, database_class):
         with db.conn:
             db.conn.executemany(
                 """INSERT INTO clipboard_history
-                   (content, content_type, timestamp, preview)
-                   VALUES (?, 'text', ?, ?)""",
-                [(text, time.time() + number / 1000, text[:120]) for number, text in enumerate(texts)],
+                   (content, content_type, timestamp, preview, pinned)
+                   VALUES (?, 'text', ?, ?, ?)""",
+                # Keep larger fixtures intact across startup retention checks.
+                [(text, time.time() + number / 1000, text[:120], number >= MAX_HISTORY_SIZE)
+                 for number, text in enumerate(texts)],
             )
     finally:
         db.close()
@@ -102,7 +107,11 @@ def main():
         size = fixture.stat().st_size
         outcome = {}
         for name, database_class in classes.items():
-            outcome[name] = measure(database_class, fixture, queries, args.runs)
+            sample = fixture.with_name(f"{name}.db")
+            shutil.copyfile(fixture, sample)
+            outcome[name] = measure(database_class, sample, queries, args.runs)
+            if outcome[name]["empty"]["total"] != args.rows:
+                raise RuntimeError(f"{name} changed the synthetic row count")
     totals = {name: {query: data["total"] for query, data in result.items()}
               for name, result in outcome.items()}
     assert totals["baseline"] == totals["current"], f"Semantic drift: {totals}"

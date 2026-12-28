@@ -60,6 +60,59 @@ def insert_text_entry(db, content, pinned=0, timestamp=None):
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_startup_error_closes_connection_before_propagating(self):
+        with (
+            closing(sqlite3.connect(":memory:")) as connection,
+            mock.patch.object(Database, "_open_or_recreate", return_value=connection),
+            mock.patch.object(Database, "_migrate", side_effect=sqlite3.OperationalError("test migration")),
+        ):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "test migration"):
+                Database(":memory:")
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+
+    def test_duplicate_renewal_rolls_back_if_expiration_fails(self):
+        with closing(Database(":memory:")) as db:
+            db.add_entry("fixture")
+            entry = db.get_history()[0]
+            db.toggle_pin(entry["id"])
+            with (
+                mock.patch("app.database.time.time", return_value=entry["timestamp"] + 3601),
+                mock.patch.object(db, "_maybe_expire", side_effect=sqlite3.OperationalError("test expiration")),
+                self.assertRaises(sqlite3.OperationalError),
+            ):
+                db.add_entry("fixture")
+            row = db.get_entry(entry["id"])
+            self.assertEqual(entry["timestamp"], row["timestamp"])
+            self.assertTrue(row["pinned"])
+            self.assertFalse(db.conn.in_transaction)
+
+    def test_recopy_renews_last_entry_before_expiry_without_creating_a_second_row(self):
+        for kind, data in (("text", None), ("file_paths", None), ("image", b"synthetic")):
+            with self.subTest(kind=kind), closing(Database(":memory:", retention_days=1)) as db:
+                now = time.time()
+                with mock.patch("app.database.time.time", return_value=now):
+                    self.assertTrue(db.add_entry("first", kind, image_data=data))
+                    entry_id = db.get_history()[0]["id"]
+                with mock.patch("app.database.time.time", return_value=now + 90000):
+                    self.assertFalse(db.add_entry("first", kind, image_data=data))
+                    self.assertTrue(db.add_entry("second"))
+                    self.assertEqual(2, db.get_history_count())
+                    self.assertEqual(now + 90000, db.get_entry(entry_id)["timestamp"])
+
+    def test_restart_applies_cap_and_preserves_pins_without_waiting_for_a_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.db"
+            with closing(Database(path)) as db, db.conn:
+                now = time.time()
+                insert_text_entry(db, "pin", pinned=1, timestamp=now - 1000)
+                for index in range(MAX_HISTORY_SIZE + 1):
+                    insert_text_entry(db, str(index), timestamp=now + index)
+            with closing(Database(path)) as reopened:
+                self.assertEqual(MAX_HISTORY_SIZE + 1, reopened.get_history_count())
+                self.assertEqual("pin", reopened.get_history()[0]["preview"])
+                self.assertEqual("1", reopened.get_history(limit=1, offset=MAX_HISTORY_SIZE)[0]["preview"])
+
     def test_search_connection_does_not_wait_for_shared_database_lock(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             db = Database(os.path.join(temp_dir, "history.db"))

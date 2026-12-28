@@ -68,6 +68,9 @@ if the history exceeds the 500-entry limit.
 When upgrading from a version that stored `clipboard_history.db` beside the application, the first migration creates a verified snapshot in the new location. The original database and any sidecar files remain as a recovery copy. Clearing the current history does not erase that old copy; remove it manually only after confirming the migrated history is complete and closing any old application instance. If migration fails, startup stops and records the error in the application log.
 
 Text entries store up to 50,000 characters, so search and paste cover that stored prefix. Longer entries explicitly show `First 50,000 of … chars` in their row. Newly copied files are labeled `FILE PATHS (text)`; selecting one pastes the saved paths as text, not the files themselves. Entries saved by older versions remain ordinary text rows. SQLite reuses freed pages, so clearing history may leave the file size unchanged.
+New text copies are skipped if the stored prefix is blank, the text contains
+an embedded NUL or it cannot be encoded as valid UTF-8. A missing or
+zero-byte database with a journal, WAL or shared-memory file blocks startup.
 If startup reports orphaned SQLite files, keep the database, journals and
 recovery copies together for recovery. Do not delete them to force startup.
 

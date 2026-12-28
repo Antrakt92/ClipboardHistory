@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -84,7 +85,13 @@ class Database:
 
     @staticmethod
     def _text_hash(content):
-        return hashlib.sha256(content.encode("utf-8")).hexdigest()
+        # Preserve full-copy deduplication without allocating a second copy
+        # of arbitrarily long text in UTF-8.
+        digest = hashlib.sha256()
+        chunk_size = 64 * 1024
+        for start in range(0, len(content), chunk_size):
+            digest.update(content[start:start + chunk_size].encode("utf-8"))
+        return digest.hexdigest()
 
     @classmethod
     def _build_text_record(cls, content):
@@ -95,7 +102,7 @@ class Database:
             "content_hash": cls._text_hash(content),
             "original_content_len": original_content_len,
             "truncated": int(original_content_len > len(stored_content)),
-            "preview": stored_content[:PREVIEW_LENGTH].replace('\n', ' ').strip(),
+            "preview": stored_content.lstrip()[:PREVIEW_LENGTH].replace('\n', ' ').replace('\r', ' ').rstrip(),
         }
 
     @staticmethod
@@ -144,7 +151,9 @@ class Database:
         db_dir = os.path.dirname(os.path.abspath(db_path))
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
-        if db_path != ":memory:" and not db_file_exists(db_path):
+        # SQLite treats a zero-byte main file as new and can discard journals
+        # on open. Refuse before giving SQLite access to the recovery files.
+        if db_path != ":memory:" and (not db_file_exists(db_path) or not os.path.getsize(db_path)):
             check_new_db_sidecars(db_path)
 
         conn = None
@@ -265,10 +274,14 @@ class Database:
         if content_type == "image":
             return self._add_image_entry(image_data)
 
-        if not content or not content.strip():
+        if not content or "\0" in content or content[:MAX_CONTENT_LENGTH].isspace():
             return False
 
-        record = self._build_text_record(content)
+        try:
+            record = self._build_text_record(content)
+        except UnicodeEncodeError:
+            # Unpaired UTF-16 surrogates cannot round-trip through SQLite.
+            return False
 
         with self.lock:
             if self._closed:
@@ -358,6 +371,8 @@ class Database:
     def _history_search_filter(search_query):
         if not search_query:
             return "", ()
+        if re.search(r"[\x00\ud800-\udfff]", search_query):
+            return "WHERE 0", ()
 
         folded_query = search_query.casefold()
         return (

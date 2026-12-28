@@ -9,8 +9,7 @@ from app.config import ICO_PATH, ICON_PATH
 log = logging.getLogger(__name__)
 
 
-def create_icon():
-    os.makedirs(os.path.dirname(ICON_PATH), exist_ok=True)
+def render_icon():
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -40,6 +39,12 @@ def create_icon():
             radius=1, fill="#7c83ff"
         )
 
+    return img
+
+
+def create_icon():
+    os.makedirs(os.path.dirname(ICON_PATH), exist_ok=True)
+    img = render_icon()
     try:
         img.save(ICON_PATH, "PNG")
         img.save(ICO_PATH, format="ICO", sizes=[(64, 64)])

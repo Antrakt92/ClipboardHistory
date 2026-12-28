@@ -12,6 +12,9 @@ Storage, clipboard filtering, search, paste-result handling, popup positioning, 
 
 Next steps:
 
+- On a disposable profile check that the tray recovers once after a backend
+  failure, then stops the app if controls remain unavailable. The synthetic
+  tests cover failed setup, timeout, stale callbacks and loop exit.
 - On a test Windows session, check text, image, and copied-file capture; excluded and unknown-owner clipboard updates; pause recording; paste cancellation notices; and search while copies arrive.
 - Check that consecutive copies still appear once each after Windows reports an already closed clipboard (error 1418). Synthetic tests cover stable, changed and unavailable sequence numbers.
 - On a disposable profile, select a large test image and immediately copy new text, select another entry or quit. Check that the newest copy survives and no delayed keystroke reaches the old window.

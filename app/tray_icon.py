@@ -1,6 +1,4 @@
-import io
 import logging
-import os
 import threading
 
 import pystray
@@ -24,9 +22,11 @@ class TrayIcon:
         is_autostart_enabled,
         on_toggle_recording_pause=None,
         is_recording_paused=None,
+        on_lost=None,
     ):
         self.on_show_popup = on_show_popup
         self.on_quit = on_quit
+        self.on_lost = on_lost or (lambda icon: self.on_quit())
         self.on_toggle_autostart = on_toggle_autostart
         self.is_autostart_enabled = is_autostart_enabled
         self.on_toggle_recording_pause = on_toggle_recording_pause or (lambda: False)
@@ -86,22 +86,21 @@ class TrayIcon:
         except Exception:
             log.warning("Tray notification unavailable", exc_info=True)
 
+    @staticmethod
+    def _load_icon():
+        with Image.open(ICON_PATH, formats=("PNG",)) as image:
+            return image.copy()
+
     def start(self):
         if self.icon:
             return
-        if not os.path.exists(ICON_PATH):
-            try:
-                from app.create_icon import create_icon
-                create_icon()
-            except Exception:
-                log.warning("Failed to generate icon file", exc_info=True)
-        if not os.path.exists(ICON_PATH):
-            log.warning("Tray icon file not found at %s — tray will not be shown", ICON_PATH)
-            return
+        try:
+            image = self._load_icon()
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            from app.create_icon import render_icon
 
-        with open(ICON_PATH, "rb") as f:
-            image = Image.open(io.BytesIO(f.read()), formats=("PNG",))
-        image.load()
+            log.warning("Using in-memory fallback for unavailable tray icon")
+            image = render_icon()
         self.icon = pystray.Icon(
             APP_NAME,
             icon=image,
@@ -128,14 +127,36 @@ class TrayIcon:
                 item("Quit", lambda icon, mi: self.on_quit()),
             )
         )
-        thread = threading.Thread(target=self.icon.run, daemon=True)
-        thread.start()
+        threading.Thread(target=self._run, args=(self.icon,), daemon=True).start()
+
+    def _run(self, icon):
+        # pystray runs setup on a separate thread. A failed setup can leave
+        # the message loop alive without a visible icon.
+        failed = threading.Event()
+
+        def setup(worker):
+            if self.icon is not worker:
+                worker.stop()
+                return
+            try:
+                worker.visible = True
+            except Exception:
+                failed.set()
+                log.exception("Tray icon could not be shown")
+                self.on_lost(worker)
+
+        try:
+            icon.run(setup=setup)
+        except Exception:
+            log.exception("Tray event loop failed")
+        finally:
+            if self.icon is icon and not failed.is_set():
+                self.on_lost(icon)
 
     def stop(self):
-        if self.icon:
+        icon, self.icon = self.icon, None
+        if icon:
             try:
-                self.icon.stop()
+                icon.stop()
             except Exception:
                 log.debug("Error stopping tray icon", exc_info=True)
-            finally:
-                self.icon = None

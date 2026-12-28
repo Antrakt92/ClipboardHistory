@@ -49,8 +49,15 @@ class Database:
         self.retention_days = retention_days
         self.lock = threading.Lock()
         self._closed = False
-        self._last_expire_time = time.time()
+        self._last_expire_time = 0
         self.conn = self._open_or_recreate(self.db_path)
+        try:
+            self._initialize()
+        except BaseException:
+            self.conn.close()
+            raise
+
+    def _initialize(self):
         self.conn.row_factory = sqlite3.Row
         # SQLite LIKE only folds ASCII; preserve literal Unicode search without
         # storing a second copy of private text or loading image payloads.
@@ -59,7 +66,9 @@ class Database:
         self.conn.execute("PRAGMA busy_timeout=3000")
         self._create_tables()
         self._migrate()
-        self._expire_old_entries()
+        with self.lock, self._write_transaction_unlocked():
+            self._maybe_expire(force=True)
+            self._cleanup_unlocked()
         self._checkpoint()
 
     @contextmanager
@@ -248,16 +257,6 @@ class Database:
         except sqlite3.DatabaseError:
             log.debug("WAL checkpoint skipped", exc_info=True)
 
-    def _expire_old_entries(self):
-        """Delete unpinned entries older than the configured retention period."""
-        cutoff = time.time() - self.retention_days * 86400
-        with self.lock:
-            self.conn.execute(
-                "DELETE FROM clipboard_history WHERE pinned = 0 AND timestamp < ?",
-                (cutoff,)
-            )
-            self.conn.commit()
-
     def add_entry(self, content, content_type="text", image_data=None):
         if content_type not in ("text", "file_paths", "image"):
             raise ValueError("Unsupported clipboard content type")
@@ -275,12 +274,13 @@ class Database:
             if self._closed:
                 return False
             cursor = self.conn.execute(
-                """SELECT content, content_type, content_hash
+                """SELECT id, content, content_type, content_hash
                    FROM clipboard_history
                    ORDER BY timestamp DESC, id DESC LIMIT 1"""
             )
             row = cursor.fetchone()
             if self._is_duplicate_text(row, content_type, record["content_hash"], record["content"]):
+                self._touch_entry_unlocked(row["id"], expire=True)
                 return False
 
             with self._write_transaction_unlocked():
@@ -322,10 +322,11 @@ class Database:
                 return False
             # Dedup: check last entry
             cursor = self.conn.execute(
-                "SELECT image_hash FROM clipboard_history ORDER BY timestamp DESC, id DESC LIMIT 1"
+                "SELECT id, image_hash FROM clipboard_history ORDER BY timestamp DESC, id DESC LIMIT 1"
             )
             row = cursor.fetchone()
             if row and row["image_hash"] == img_hash:
+                self._touch_entry_unlocked(row["id"], expire=True)
                 return False
 
             size_kb = len(image_data) // 1024
@@ -489,11 +490,17 @@ class Database:
         with self.lock:
             if self._closed:
                 return
-            with self._write_transaction_unlocked():
-                self.conn.execute(
-                    "UPDATE clipboard_history SET timestamp = ? WHERE id = ?",
-                    (time.time(), entry_id)
-                )
+            self._touch_entry_unlocked(entry_id, expire=False)
+
+    def _touch_entry_unlocked(self, entry_id, *, expire):
+        with self._write_transaction_unlocked():
+            self.conn.execute(
+                "UPDATE clipboard_history SET timestamp = ? WHERE id = ?",
+                (time.time(), entry_id),
+            )
+            if expire:
+                # Renew a repeated copy before expiry can remove it after a long idle period.
+                self._maybe_expire()
 
     def toggle_pin(self, entry_id):
         with self.lock:
@@ -541,10 +548,10 @@ class Database:
                 )
             """, (to_delete,))
 
-    def _maybe_expire(self):
+    def _maybe_expire(self, *, force=False):
         """Run expiration at most once per hour (called inside lock)."""
         now = time.time()
-        if now - self._last_expire_time < 3600:
+        if not force and now - self._last_expire_time < 3600:
             return
         self._last_expire_time = now
         cutoff = now - self.retention_days * 86400

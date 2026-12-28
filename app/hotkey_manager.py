@@ -59,8 +59,9 @@ HOTKEY_ID = 1
 
 
 class HotkeyManager:
-    def __init__(self, on_activate):
+    def __init__(self, on_activate, on_lost=None):
         self.on_activate = on_activate
+        self.on_lost = on_lost
         self._thread = None
         self._thread_id = None
         self._ready = threading.Event()
@@ -131,6 +132,7 @@ class HotkeyManager:
                     except Exception:
                         log.exception("Hotkey activation callback failed")
         finally:
+            was_registered = self.registered
             try:
                 if self.registered:
                     user32.UnregisterHotKey(None, HOTKEY_ID)
@@ -138,3 +140,5 @@ class HotkeyManager:
                 self.registered = False
                 self._thread_id = None
                 self._ready.set()
+                if was_registered and not self._stop_requested.is_set() and self.on_lost:
+                    self.on_lost(self)

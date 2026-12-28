@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.0.2 — 2026-12-28
+
+### Capture and paste
+
+- A delayed image paste no longer overwrites a newer copy or selection.
+  Quitting cancels pending automatic input. A failed paste worker now
+  reports when the selected item was copied but could not be pasted.
+- Pausing cancels in-flight reads. The tray reports unexpected clipboard
+  listener or hotkey shutdowns.
+
+### History and search
+
+- Clear confirmations expire after two seconds even if the UI is busy.
+  Row actions are blocked during a clear, and failed clears show a notice.
+- Corrected stale search results and pagination while typing. The popup
+  reuses cached thumbnails and skips decoding obsolete results.
+- Copying the latest item again renews its timestamp without creating
+  another row. Startup now enforces the 500-entry unpinned limit as well as
+  expiry. Pins are exempt from both limits.
+
+### Startup and recovery
+
+- Duplicate keys in privacy settings now stop startup. Keep one value per
+  key. Preserve any orphaned legacy SQLite files if migration stops.
+- Fixed autostart detection through directory junctions and preserved the
+  previous launcher if publishing its update fails. Application logs omit
+  raw exception details. Offline compaction rejects linked journal files.
+
 ## 2.0.1 — 2026-12-28
 
 - Fixed a problem where new copies could disappear from history and the popup

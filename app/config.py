@@ -63,14 +63,25 @@ def _is_executable_name(name):
     return not re.fullmatch(r"con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]", stem)
 
 
+def _unique_policy_keys(pairs):
+    settings = dict(pairs)
+    if len(settings) != len(pairs):
+        raise ValueError("Duplicate privacy settings key")
+    return settings
+
+
 def load_privacy_settings(path=None):
     """Read optional privacy policy; reject malformed policy before capture starts."""
     path = PRIVACY_SETTINGS_PATH if path is None else path
+    # A dangling link or a policy that disappears during startup is not
+    # permission to record everything with defaults.
     try:
-        with open(path, "r", encoding="utf-8") as source:
-            value = json.load(source)
+        os.lstat(path)
     except FileNotFoundError:
         return {"retention_days": DEFAULT_RETENTION_DAYS, "excluded_processes": ()}
+    try:
+        with open(path, "r", encoding="utf-8") as source:
+            value = json.load(source, object_pairs_hook=_unique_policy_keys)
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("Invalid privacy settings JSON") from exc
     if not isinstance(value, dict) or set(value) - {"retention_days", "excluded_processes"}:
@@ -111,7 +122,10 @@ def migrate_legacy_db(old_db=_OLD_DB, db_path=DB_PATH):
             busy_since = None
 
     try:
-        if db_file_exists(db_path) or not db_file_exists(old_db):
+        if db_file_exists(db_path):
+            return
+        if not db_file_exists(old_db):
+            check_new_db_sidecars(old_db)
             return
         destination_dir = os.path.dirname(os.path.abspath(db_path))
         ensure_data_dir(destination_dir)

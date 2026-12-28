@@ -40,13 +40,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.config import DB_PATH
+from app.config import DB_PATH, DB_SIDECAR_SUFFIXES
 
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_ACTIVE = 2
 
-_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 _BUSY_TIMEOUT_MS = 5000
 
 _HONEST_LIMITS = (
@@ -80,14 +79,16 @@ def _single_file(path, expected=None):
 def _nonempty_sidecars(db_path_str):
     """Only absence is safe to ignore. An unreadable journal needs attention."""
     found = []
-    for suffix in _SIDECAR_SUFFIXES:
+    for suffix in DB_SIDECAR_SUFFIXES:
         sidecar = db_path_str + suffix
         try:
-            size = os.path.getsize(sidecar)
+            info = os.lstat(sidecar)
         except FileNotFoundError:
             continue
-        if size > 0:
-            found.append((sidecar, size))
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("Unexpected file type or link at SQLite sidecar path")
+        if info.st_size > 0:
+            found.append((sidecar, info.st_size))
     return found
 
 

@@ -2,6 +2,8 @@ import io
 import unittest
 from unittest import mock
 
+import pywintypes
+import winerror
 from PIL import Image
 
 from app import paste_engine
@@ -54,6 +56,9 @@ class FakeMonitor:
         self.clear_calls = 0
         self.own_sequences = []
 
+    def prepare_write(self):
+        pass
+
     def set_ignore_next(self):
         self.set_calls += 1
 
@@ -65,16 +70,15 @@ class FakeMonitor:
 
 
 class StubPasteEngine(PasteEngine):
-    def __init__(self, text_ok=True, completion=None, thread_factory=None):
+    def __init__(self, completion=None, thread_factory=None):
         super().__init__(thread_factory=thread_factory)
-        self.text_ok = text_ok
         self.completion = completion or make_completion()
         self.focus_calls = []
 
-    def _set_clipboard_text(self, content):
-        return paste_engine.ClipboardWriteResult(self.text_ok, 77 if self.text_ok else None)
+    def _set_clipboard_text(self, content, request, monitor):
+        return paste_engine.ClipboardWriteResult(True, 77)
 
-    def _focus_and_press(self, target_hwnd, expected_sequence=None):
+    def _focus_and_press(self, target_hwnd, expected_sequence=None, request=None):
         self.focus_calls.append(target_hwnd)
         return self.completion
 
@@ -113,6 +117,85 @@ class FakeKernel32:
 
 
 class PasteEngineTests(unittest.TestCase):
+    def setUp(self):
+        self.sequence = self.enterContext(mock.patch.object(
+            paste_engine.user32, "GetClipboardSequenceNumber", return_value=51,
+        ))
+
+    def test_copy_during_conversion_is_not_suppressed_or_overwritten(self):
+        monitor = FakeMonitor()
+        engine = PasteEngine(thread_factory=mock.Mock())
+
+        def copy_during_decode(_png):
+            self.assertEqual(0, monitor.set_calls)
+            self.sequence.return_value = 52
+            return b"fixture"
+
+        with mock.patch.object(paste_engine, "_stored_png_to_dib", side_effect=copy_during_decode), \
+                mock.patch.object(paste_engine, "win32clipboard") as cb:
+            result = engine.paste("", "image", image_data=b"fixture", monitor=monitor)
+        self.assertEqual("clipboard_changed", result.reason)
+        cb.EmptyClipboard.assert_not_called()
+        self.assertEqual(0, monitor.set_calls)
+
+    def test_copy_while_opening_cancels_before_empty(self):
+        monitor = FakeMonitor()
+        with mock.patch.object(paste_engine, "win32clipboard") as cb:
+            cb.OpenClipboard.side_effect = lambda: setattr(self.sequence, "return_value", 52)
+            result = PasteEngine(thread_factory=mock.Mock()).paste("fixture", monitor=monitor)
+        self.assertEqual("clipboard_changed", result.reason)
+        self.assertEqual(0, monitor.set_calls)
+        cb.EmptyClipboard.assert_not_called()
+        cb.CloseClipboard.assert_called_once()
+
+    def test_old_selection_cannot_start_after_later_selection_or_shutdown(self):
+        engine = PasteEngine()
+        first = engine.begin_request()
+        second = engine.begin_request()
+        with mock.patch.object(paste_engine, "win32clipboard") as cb:
+            self.assertEqual("superseded", engine.paste("old", request=first).reason)
+            engine.stop()
+            self.assertEqual("superseded", engine.paste("late", request=second).reason)
+            self.assertEqual("superseded", engine.paste("stopped").reason)
+            cb.OpenClipboard.assert_not_called()
+
+    def test_cancel_during_paste_delay_blocks_send(self):
+        for cancel in ("begin_request", "stop"):
+            engine = PasteEngine()
+            user = FakeUser32(send_count=4)
+            user.GetClipboardSequenceNumber = mock.Mock(return_value=51)
+            action = getattr(engine, cancel)
+            with self.subTest(cancel=cancel), mock.patch.object(paste_engine, "user32", user), \
+                    mock.patch.object(paste_engine.time, "sleep", side_effect=lambda _, action=action: action()):
+                result = engine._focus_and_press(100, 51, engine.begin_request())
+            self.assertEqual("superseded", result.reason)
+            self.assertEqual(0, user.send_calls)
+
+    def test_worker_start_failure_preserves_successful_copy(self):
+        factory = mock.Mock()
+        factory.return_value.start.side_effect = RuntimeError("thread unavailable")
+        self.sequence.return_value = 77
+        with self.assertLogs("app.paste_engine", level="WARNING"):
+            result = StubPasteEngine(thread_factory=factory).paste("fixture")
+        self.assertTrue(result.clipboard_set)
+        self.assertFalse(result.started)
+        self.assertEqual("worker_unavailable", result.reason)
+
+    def test_failed_close_after_write_keeps_suppression_and_cancels_input(self):
+        monitor = FakeMonitor()
+        worker = mock.Mock()
+        with mock.patch.object(paste_engine, "win32clipboard") as cb:
+            cb.CloseClipboard.side_effect = pywintypes.error(
+                winerror.ERROR_CLIPBOARD_NOT_OPEN, "CloseClipboard", "synthetic",
+            )
+            result = PasteEngine(worker).paste("fixture", monitor=monitor)
+        cb.SetClipboardText.assert_called_once()
+        self.assertTrue(result.clipboard_set)
+        self.assertFalse(result.started)
+        self.assertEqual("clipboard_verification_failed", result.reason)
+        self.assertEqual((1, 0), (monitor.set_calls, monitor.clear_calls))
+        worker.assert_not_called()
+
     def test_held_modifier_does_not_send_another_shortcut(self):
         for key in (0x10, 0x11, 0x12, 0x5B, 0x5C):
             with self.subTest(key=key):
@@ -184,7 +267,8 @@ class PasteEngineTests(unittest.TestCase):
             mock.patch.object(paste_engine.kernel32, "GlobalSize", side_effect=lambda _handle: len(state["dib"]) + 16), \
             mock.patch.object(paste_engine.win32clipboard, "GetClipboardData", side_effect=lambda _fmt: state["dib"]), \
             mock.patch.object(paste_engine.user32, "GetClipboardSequenceNumber", side_effect=lambda: state["sequence"]):
-            result = PasteEngine()._set_clipboard_image(png)
+            engine = PasteEngine()
+            result = engine._set_clipboard_image(png, engine.begin_request(), None)
 
         self.assertTrue(result.clipboard_set)
         self.assertEqual(101, result.sequence)
@@ -208,11 +292,12 @@ class PasteEngineTests(unittest.TestCase):
             mock.patch.object(paste_engine.kernel32, "GlobalSize", return_value=100), \
             mock.patch.object(paste_engine.win32clipboard, "GetClipboardData", side_effect=lambda _fmt: events.append("read") or "synthetic fixture"), \
             mock.patch.object(paste_engine.user32, "GetClipboardSequenceNumber", side_effect=lambda: events.append("sequence") or sequence[0]):
-            result = PasteEngine()._set_clipboard_text("synthetic fixture")
+            engine = PasteEngine()
+            result = engine._set_clipboard_text("synthetic fixture", engine.begin_request(), None)
 
         self.assertTrue(result.clipboard_set)
         self.assertEqual(78, result.sequence)
-        self.assertEqual(["open", "write", "close", "open", "read", "sequence", "close"], events)
+        self.assertEqual(["sequence", "sequence", "open", "sequence", "write", "close", "open", "read", "sequence", "close"], events)
 
     def test_readback_mismatch_clears_suppression_but_busy_does_not(self):
         for readable, size, cleared in ((True, 20, 1), (False, 20, 0), (True, 1_000_000, 0)):
@@ -333,9 +418,11 @@ class PasteEngineTests(unittest.TestCase):
     def test_clipboard_write_failure_clears_ignore_and_does_not_start_worker(self):
         threads = SyncThreadFactory()
         monitor = FakeMonitor()
-        engine = StubPasteEngine(text_ok=False, thread_factory=threads)
+        engine = PasteEngine(thread_factory=threads)
 
-        with self.assertLogs("app.paste_engine", level="WARNING"):
+        with self.assertLogs("app.paste_engine", level="WARNING"), \
+                mock.patch.object(paste_engine, "win32clipboard") as cb:
+            cb.EmptyClipboard.side_effect = RuntimeError("write rejected")
             result = engine.paste("hello", monitor=monitor)
 
         self.assertFalse(result.clipboard_set)
@@ -370,7 +457,7 @@ class PasteEngineTests(unittest.TestCase):
             mock.patch.object(engine, "_set_clipboard_image") as image_write:
             result = engine.paste(paths, content_type="file_paths", target_hwnd=456)
         self.assertTrue(result.started)
-        write.assert_called_once_with(paths)
+        write.assert_called_once_with(paths, mock.ANY, None)
         image_write.assert_not_called()
 
     def test_focus_and_press_succeeds_when_send_input_sends_all_events(self):
@@ -494,7 +581,7 @@ class PasteEngineTests(unittest.TestCase):
         with io.BytesIO() as buf, Image.new("RGB", (4, 4)) as image:
             image.save(buf, format="BMP")
             with mock.patch.object(paste_engine, "_open_clipboard_retry", return_value=False) as retry:
-                result = PasteEngine()._set_clipboard_image(buf.getvalue())
+                result = PasteEngine().paste("", "image", image_data=buf.getvalue())
         self.assertFalse(result.clipboard_set)
         retry.assert_not_called()
 
@@ -502,7 +589,7 @@ class PasteEngineTests(unittest.TestCase):
         with mock.patch.object(paste_engine, "load_stored_png", side_effect=RuntimeError("synthetic-private")), \
             mock.patch.object(paste_engine, "_open_clipboard_retry", return_value=False) as retry, \
             self.assertLogs("app.paste_engine", level="DEBUG") as logs:
-            result = PasteEngine()._set_clipboard_image(b"fixture")
+            result = PasteEngine().paste("", "image", image_data=b"fixture")
         self.assertFalse(result.clipboard_set)
         retry.assert_not_called()
         self.assertNotIn("synthetic-private", "\n".join(logs.output))
@@ -513,7 +600,7 @@ class PasteEngineTests(unittest.TestCase):
             with mock.patch("app.config.MAX_IMAGE_PIXELS", 15), \
                 mock.patch("PIL.PngImagePlugin.PngImageFile.load") as decode, \
                 mock.patch.object(paste_engine, "_open_clipboard_retry", return_value=False) as retry:
-                result = PasteEngine()._set_clipboard_image(buf.getvalue())
+                result = PasteEngine().paste("", "image", image_data=buf.getvalue())
         self.assertFalse(result.clipboard_set)
         decode.assert_not_called()
         retry.assert_not_called()
@@ -536,7 +623,7 @@ class PasteEngineTests(unittest.TestCase):
             mock.patch.object(paste_engine.win32clipboard, "SetClipboardData"), \
             mock.patch.object(paste_engine.win32clipboard, "CloseClipboard"), \
             mock.patch.object(PasteEngine, "_capture_written_sequence", return_value=999):
-            result = PasteEngine()._set_clipboard_image(png_bytes)
+            result = PasteEngine().paste("", "image", image_data=png_bytes)
 
         self.assertFalse(result.clipboard_set)
         decode.assert_not_called()
@@ -624,15 +711,17 @@ class PasteEngineTests(unittest.TestCase):
         self.assertFalse(result.clipboard_set)
         self.assertEqual("clipboard_write_failed", result.reason)
         empty.assert_not_called()
-        self.assertEqual(1, monitor.clear_calls)
+        self.assertEqual(0, monitor.set_calls)
+        self.assertEqual(0, monitor.clear_calls)
 
     def test_verified_write_registers_own_sequence(self):
         threads = SyncThreadFactory()
         monitor = FakeMonitor()
         engine = PasteEngine(thread_factory=threads)
-        with mock.patch.object(engine, "_set_clipboard_text",
-                              return_value=paste_engine.ClipboardWriteResult(True, 77)), \
+        with mock.patch.object(paste_engine, "win32clipboard") as cb, \
+            mock.patch.object(engine, "_capture_written_sequence", return_value=(77, False)), \
             mock.patch.object(PasteEngine, "_focus_and_press", return_value=make_completion()):
+            cb.CF_UNICODETEXT = 13
             result = engine.paste("hello", monitor=monitor)
 
         self.assertTrue(result.started)

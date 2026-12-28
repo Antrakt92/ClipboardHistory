@@ -20,6 +20,21 @@ def make_legacy_database(path):
 
 
 class LegacyMigrationTests(unittest.TestCase):
+    def test_missing_legacy_main_with_recovery_files_stops_first_launch_only(self):
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "legacy.db"
+                destination = Path(directory) / "history.db"
+                sidecar = Path(str(source) + suffix)
+                sidecar.write_bytes(b"synthetic recovery file")
+                with self.assertLogs("app.config", level="ERROR"), self.assertRaises(sqlite3.OperationalError):
+                    migrate_legacy_db(source, destination)
+                self.assertFalse(destination.exists())
+                destination.write_bytes(b"current fixture")
+                migrate_legacy_db(source, destination)
+                self.assertEqual(b"current fixture", destination.read_bytes())
+                self.assertEqual(b"synthetic recovery file", sidecar.read_bytes())
+
     def test_inaccessible_legacy_database_cannot_be_treated_as_missing(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "legacy.db"
@@ -221,6 +236,25 @@ class LegacyMigrationTests(unittest.TestCase):
 
 
 class PrivacySettingsTests(unittest.TestCase):
+    def test_duplicate_keys_cannot_silently_replace_privacy_policy(self):
+        for raw in (
+            '{"excluded_processes":["private.exe"],"excluded_processes":[]}',
+            '{"retention_days":1,"retention_days":365}',
+        ):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "privacy.json"
+                path.write_text(raw, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_privacy_settings(path)
+
+    def test_missing_target_of_present_policy_is_not_an_absent_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "privacy.json"
+            path.touch()
+            # A dangling link is visible to lstat but its target cannot be opened.
+            with mock.patch("builtins.open", side_effect=FileNotFoundError()), self.assertRaises(OSError):
+                load_privacy_settings(path)
+
     def test_missing_settings_preserve_existing_defaults(self):
         with tempfile.TemporaryDirectory() as directory:
             settings = load_privacy_settings(Path(directory) / "missing.json")

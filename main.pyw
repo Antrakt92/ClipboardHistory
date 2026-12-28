@@ -94,10 +94,8 @@ class ClipboardHistoryApp:
                     self.monitor.startup_error_message,
                     self.monitor.startup_error_code,
                 )
-            else:
-                self._clear_runtime_issue("clipboard_listener")
 
-            self.hotkey = HotkeyManager(on_activate=self._on_hotkey)
+            self.hotkey = HotkeyManager(on_activate=self._on_hotkey, on_lost=self._on_hotkey_lost)
             self.hotkey.start()
 
             if not self.hotkey.wait_ready():
@@ -109,8 +107,6 @@ class ClipboardHistoryApp:
                     self.hotkey.error_message,
                     self.hotkey.error_code,
                 )
-            else:
-                self._clear_runtime_issue("hotkey")
 
             self.tray = TrayIcon(
                 on_show_popup=lambda: self._show_popup_from_tray(),
@@ -139,6 +135,8 @@ class ClipboardHistoryApp:
 
     def _toggle_recording_pause(self):
         paused = self.recording_state.toggle()
+        if paused:
+            self.monitor.cancel_pending_read()
         log.info("Recording paused" if paused else "Recording resumed")
         self._schedule_status_refresh()
         return paused
@@ -201,7 +199,7 @@ class ClipboardHistoryApp:
                 hotkey.stop()
             except Exception:
                 log.exception("Hotkey stop before retry failed")
-            retry = HotkeyManager(on_activate=self._on_hotkey)
+            retry = HotkeyManager(on_activate=self._on_hotkey, on_lost=self._on_hotkey_lost)
             # Shutdown must also be able to stop a registration still in flight.
             self.hotkey = retry
             if not self._ui_running:
@@ -214,6 +212,8 @@ class ClipboardHistoryApp:
                 ready = False
             if ready and self._ui_running:
                 self._clear_runtime_issue("hotkey")
+                if not retry.registered:
+                    self._on_hotkey_lost(retry)
             else:
                 retry.stop()
                 if not self._ui_running:
@@ -224,6 +224,12 @@ class ClipboardHistoryApp:
         # Capture foreground window on the tray thread before Tk shifts focus
         hwnd = ctypes.windll.user32.GetForegroundWindow()
         self._schedule_ui_callback(self.show_popup, hwnd)
+
+    def _on_hotkey_lost(self, worker):
+        if worker is self.hotkey:
+            self._set_runtime_issue(
+                "hotkey", "Hotkey unavailable", worker.error_message or "Hotkey listener stopped", worker.error_code,
+            )
 
     def _on_hotkey(self):
         if not self._ui_running:
@@ -262,6 +268,7 @@ class ClipboardHistoryApp:
 
     def _stop_components(self):
         """Stop all started components safely (used by quit and init-failure cleanup)."""
+        self.paste_engine.stop()
         if self.monitor:
             try:
                 self.monitor.stop()

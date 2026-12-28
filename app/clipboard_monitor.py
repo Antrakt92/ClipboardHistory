@@ -157,6 +157,7 @@ class ClipboardMonitor:
         self._timer_factory = timer_factory or threading.Timer
         self._retry_lock = threading.Lock()
         self._retry_timer = None
+        self._retry_index = 0
         self._retry_generation = 0
         self._last_clipboard_warning = 0
         self._clipboard_read_issue_active = False
@@ -182,20 +183,26 @@ class ClipboardMonitor:
         if self._thread.is_alive():
             self._thread.join(timeout)
 
-    def set_ignore_next(self):
+    def cancel_pending_read(self):
+        """Pause invalidates in-flight work even if recording resumes quickly."""
+        self._cancel_clipboard_retry()
+
+    def prepare_write(self):
         # A foreign update may be waiting on a busy-clipboard retry. Cancel
         # first (bumping the generation retires the timer), then read: this
         # is the last chance to record content our own write is about to
         # overwrite. No pending retry means the clipboard holds already
         # recorded content (or our previous paste), which must NOT be re-read.
-        with self._retry_lock:
-            retry_pending = self._retry_timer is not None
+        generation, retry_index = self._cancel_clipboard_retry(only_pending=True)
+        if retry_index is not None:
+            result = self._read_clipboard_once(expected_generation=generation)
+            if result == CLIPBOARD_READ_BUSY:
+                # The write may also fail to open the clipboard. Retain the
+                # remaining retry budget until the writer actually gets access.
+                self._schedule_clipboard_retry(retry_index, expected_generation=generation)
+
+    def set_ignore_next(self):
         self._cancel_clipboard_retry()
-        if retry_pending:
-            try:
-                self._read_clipboard_once()
-            except Exception:
-                log.debug("Pre-paste foreign clipboard read failed", exc_info=True)
         with self._ignore_lock:
             self._ignore_next = True
 
@@ -220,72 +227,59 @@ class ClipboardMonitor:
         self._thread_id = kernel32.GetCurrentThreadId()
         hinstance = kernel32.GetModuleHandleW(None)
         class_name = "ClipboardHistoryMonitor"
-        class_registered = False
-
         self._wndproc_ref = WNDPROC(self._wnd_proc)
-
         wc = WNDCLASS()
         wc.lpfnWndProc = self._wndproc_ref
         wc.hInstance = hinstance
         wc.lpszClassName = class_name
 
-        if not user32.RegisterClassW(ctypes.byref(wc)):
-            self._set_startup_failure("RegisterClassW")
-            self._ready.set()
-            self._thread_id = None
-            return
-        class_registered = True
+        class_registered = False
+        try:
+            if not user32.RegisterClassW(ctypes.byref(wc)):
+                self._report_listener_failure("RegisterClassW")
+                return
+            class_registered = True
+            HWND_MESSAGE = ctypes.wintypes.HWND(-3)
+            self._hwnd = user32.CreateWindowExW(
+                0, class_name, "ClipboardMonitorWindow",
+                0, 0, 0, 0, 0,
+                HWND_MESSAGE, None, hinstance, None
+            )
+            if not self._hwnd:
+                self._report_listener_failure("CreateWindowExW")
+                return
+            if not user32.AddClipboardFormatListener(self._hwnd):
+                self._report_listener_failure("AddClipboardFormatListener")
+                return
 
-        HWND_MESSAGE = ctypes.wintypes.HWND(-3)
-        self._hwnd = user32.CreateWindowExW(
-            0, class_name, "ClipboardMonitorWindow",
-            0, 0, 0, 0, 0,
-            HWND_MESSAGE, None, hinstance, None
-        )
-
-        if not self._hwnd:
-            self._set_startup_failure("CreateWindowExW")
+            self.listener_registered = True
+            self._notify_status("clipboard_listener")
             self._ready.set()
+            msg = ctypes.wintypes.MSG()
+            while self._running.is_set():
+                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if ret <= 0:
+                    if self._running.is_set():
+                        self._report_listener_failure("GetMessageW" if ret < 0 else "Message loop", ret < 0)
+                    break
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            self._running.clear()
+            self._cancel_clipboard_retry()
+            registered, self.listener_registered = self.listener_registered, False
             self._thread_id = None
+            self._ready.set()
+            if registered:
+                user32.RemoveClipboardFormatListener(self._hwnd)
+            if self._hwnd:
+                user32.DestroyWindow(self._hwnd)
+                self._hwnd = None
             if class_registered:
                 user32.UnregisterClassW(class_name, hinstance)
-            return
 
-        if not user32.AddClipboardFormatListener(self._hwnd):
-            self._set_startup_failure("AddClipboardFormatListener")
-            self._ready.set()
-            user32.DestroyWindow(self._hwnd)
-            self._hwnd = None
-            self._thread_id = None
-            if class_registered:
-                user32.UnregisterClassW(class_name, hinstance)
-            return
-
-        self.listener_registered = True
-        self.startup_error_code = None
-        self.startup_error_message = None
-        self._notify_status("clipboard_listener")
-        self._ready.set()
-
-        msg = ctypes.wintypes.MSG()
-        while self._running.is_set():
-            ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-            if ret <= 0:
-                break
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
-
-        if self.listener_registered and self._hwnd:
-            user32.RemoveClipboardFormatListener(self._hwnd)
-        if self._hwnd:
-            user32.DestroyWindow(self._hwnd)
-            self._hwnd = None
-        if class_registered:
-            user32.UnregisterClassW(class_name, hinstance)
-        self._thread_id = None
-
-    def _set_startup_failure(self, operation):
-        self.startup_error_code = kernel32.GetLastError()
+    def _report_listener_failure(self, operation, with_error_code=True):
+        self.startup_error_code = kernel32.GetLastError() if with_error_code else None
         self.startup_error_message = f"{operation} failed for clipboard monitor"
         log.error("%s, error=%s", self.startup_error_message, self.startup_error_code)
         self._notify_status(
@@ -320,15 +314,13 @@ class ClipboardMonitor:
                 if current and current in self._own_sequences:
                     return True
             if self._ignore_next:
-                # Residual over-consume window: a second paste armed the flag
-                # while the first write's sequence was still unregistered, and
-                # a foreign update landed in between. Microseconds wide.
+                # Fallback until the clipboard write has a verified sequence.
                 self._ignore_next = False
                 return True
             return False
 
     def _read_clipboard(self):
-        generation = self._cancel_clipboard_retry()
+        generation, _ = self._cancel_clipboard_retry()
         result = self._read_clipboard_once(expected_generation=generation)
         with self._retry_lock:
             if generation != self._retry_generation:
@@ -462,14 +454,20 @@ class ClipboardMonitor:
         with self._retry_lock:
             if self._retry_timer is not None or generation != self._retry_generation:
                 return False
-            timer = self._timer_factory(
-                delay,
-                lambda: self._run_clipboard_retry(retry_index + 1, generation),
-            )
-            timer.daemon = True
-            self._retry_timer = timer
-            timer.start()
-        return True
+            try:
+                timer = self._timer_factory(
+                    delay,
+                    lambda: self._run_clipboard_retry(retry_index + 1, generation),
+                )
+                timer.daemon = True
+                self._retry_timer = timer
+                self._retry_index = retry_index
+                timer.start()
+                return True
+            except (RuntimeError, OSError):
+                self._retry_timer = None
+        self._report_clipboard_read_error()
+        return False
 
     def _run_clipboard_retry(self, retry_index, generation):
         with self._retry_lock:
@@ -491,15 +489,18 @@ class ClipboardMonitor:
         else:
             self._report_clipboard_read_error()
 
-    def _cancel_clipboard_retry(self):
+    def _cancel_clipboard_retry(self, *, only_pending=False):
         with self._retry_lock:
+            if only_pending and self._retry_timer is None:
+                return self._retry_generation, None
             self._retry_generation += 1
             generation = self._retry_generation
             timer = self._retry_timer
+            retry_index = self._retry_index if timer is not None else None
             self._retry_timer = None
         if timer is not None:
             timer.cancel()
-        return generation
+        return generation, retry_index
 
     def _report_clipboard_read_exhausted(self):
         now = _time.time()

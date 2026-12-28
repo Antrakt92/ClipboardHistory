@@ -7,6 +7,7 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 
+import pywintypes
 import win32clipboard
 
 from app.clipboard_access import try_open_clipboard
@@ -48,11 +49,18 @@ INPUT_KEYBOARD = 1
 CLIPBOARD_ALLOCATION_SLACK = 64 * 1024
 
 
+@dataclass(frozen=True, eq=False)
+class PasteRequest:
+    # Each selection has its own identity, even with an unchanged clipboard.
+    sequence: int
+
+
 @dataclass(frozen=True)
 class ClipboardWriteResult:
     clipboard_set: bool
     sequence: int | None = None
     foreign_evidence: bool = False
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -129,6 +137,27 @@ class PasteEngine:
     def __init__(self, thread_factory=None):
         self._thread_factory = thread_factory or threading.Thread
 
+        self._request_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._current_request = None
+        self._stopped = False
+
+    def begin_request(self):
+        """Reserve the selection on the UI thread, before an image worker starts."""
+        with self._request_lock:
+            request = PasteRequest(user32.GetClipboardSequenceNumber() if not self._stopped else 0)
+            if not self._stopped:
+                self._current_request = request
+            return request
+
+    def stop(self):
+        with self._request_lock:
+            self._stopped = True
+            self._current_request = None
+
+    def _superseded(self, request):
+        return self._stopped or (request is not None and request is not self._current_request)
+
     def paste(
         self,
         content,
@@ -137,49 +166,29 @@ class PasteEngine:
         monitor=None,
         image_data=None,
         on_complete=None,
+        request=None,
     ):
         """Set clipboard and send Ctrl+V. Runs blocking part in a background thread."""
-        # Set ignore BEFORE clipboard write to avoid race condition:
-        # the monitor thread could process WM_CLIPBOARDUPDATE before
-        # we get a chance to set the flag after writing.
-        if monitor:
-            monitor.set_ignore_next()
+        if request is None:
+            request = self.begin_request()
+        if self._superseded(request):
+            return PasteStartResult(False, False, content_type, "superseded")
 
-        if content_type == "image" and image_data:
-            write_result = self._set_clipboard_image(image_data)
-        elif content_type == "image":
-            # A history row without image bytes must never reach the clipboard
-            # as an empty write: that would wipe the user's current content.
-            log.warning("Image paste requested without image data, aborting paste")
-            if monitor:
-                monitor.clear_ignore()
-            return PasteStartResult(
-                clipboard_set=False,
-                started=False,
-                content_type=content_type,
-                reason="clipboard_write_failed",
-            )
+        if content_type == "image":
+            if not image_data:
+                log.warning("Image paste requested without image data, aborting paste")
+                return PasteStartResult(False, False, content_type, "clipboard_write_failed")
+            write_result = self._set_clipboard_image(image_data, request, monitor)
         else:
-            write_result = self._set_clipboard_text(content)
-
+            write_result = self._set_clipboard_text(content, request, monitor)
+        if self._superseded(request):
+            return PasteStartResult(write_result.clipboard_set, False, content_type, "superseded")
         if not write_result.clipboard_set:
-            log.warning("Failed to set clipboard data, aborting paste")
-            # Reset ignore flag since clipboard write failed
-            if monitor:
-                monitor.clear_ignore()
-            return PasteStartResult(
-                clipboard_set=False,
-                started=False,
-                content_type=content_type,
-                reason="clipboard_write_failed",
-            )
+            if not write_result.reason:
+                log.warning("Failed to set clipboard data, aborting paste")
+            return PasteStartResult(False, False, content_type, write_result.reason or "clipboard_write_failed")
 
         if not write_result.sequence:
-            # The write did emit a clipboard update; keep its ignore-next state,
-            # unless the readback saw foreign content: then our suppression
-            # would eat someone else's copy, so drop it and let it record.
-            if write_result.foreign_evidence and monitor:
-                monitor.clear_ignore()
             return PasteStartResult(
                 clipboard_set=True,
                 started=False,
@@ -187,23 +196,25 @@ class PasteEngine:
                 reason="clipboard_changed" if write_result.foreign_evidence else "clipboard_verification_failed",
             )
 
-        if monitor:
-            monitor.set_own_sequence(write_result.sequence)
-
         # Run focus + keypress in a thread to avoid blocking Tk main loop
-        self._thread_factory(
-            target=self._run_paste_worker,
-            args=(target_hwnd, on_complete, write_result.sequence),
-            daemon=True,
-        ).start()
+        try:
+            self._thread_factory(
+                target=self._run_paste_worker,
+                args=(target_hwnd, on_complete, write_result.sequence, request),
+                daemon=True,
+            ).start()
+        except (RuntimeError, OSError):
+            log.warning("Automatic paste worker could not start")
+            reason = self._clipboard_cancel_reason(write_result.sequence) or "worker_unavailable"
+            return PasteStartResult(True, False, content_type, reason)
         return PasteStartResult(
             clipboard_set=True,
             started=True,
             content_type=content_type,
         )
 
-    def _run_paste_worker(self, target_hwnd, on_complete, sequence):
-        completion = self._focus_and_press(target_hwnd, expected_sequence=sequence)
+    def _run_paste_worker(self, target_hwnd, on_complete, sequence, request):
+        completion = self._focus_and_press(target_hwnd, expected_sequence=sequence, request=request)
         if on_complete:
             try:
                 on_complete(completion)
@@ -231,14 +242,14 @@ class PasteEngine:
             return "clipboard_changed"
         return None
 
-    def _focus_and_press(self, target_hwnd, expected_sequence=None):
+    def _focus_and_press(self, target_hwnd, expected_sequence=None, request=None):
         target_valid = bool(target_hwnd and user32.IsWindow(target_hwnd))
         focus_attempted = False
         focus_succeeded = None
         focus_error = None
         modifiers_released = False
 
-        if target_valid:
+        if target_valid and not self._superseded(request):
             focus_attempted = True
             result = user32.SetForegroundWindow(target_hwnd)
             focus_succeeded = bool(result)
@@ -277,6 +288,12 @@ class PasteEngine:
             elif user32.GetForegroundWindow() != target_hwnd:
                 reason = "focus_changed"
             reason = self._clipboard_cancel_reason(expected_sequence) or reason
+        # Keep cancellation and the final injection mutually exclusive.
+        with self._request_lock:
+            if self._superseded(request):
+                reason = "superseded"
+            if reason is None:
+                sent = self._send_input()
         if reason is not None:
             return PasteCompletion(
                 target_hwnd=target_hwnd,
@@ -291,18 +308,6 @@ class PasteEngine:
                 reason=reason,
             )
 
-        # Ctrl+V via SendInput (more reliable than deprecated keybd_event)
-        inputs = (INPUT * EXPECTED_INPUT_COUNT)(
-            self._make_key_input(VK_CONTROL, SCAN_CONTROL),
-            self._make_key_input(VK_V, SCAN_V),
-            self._make_key_input(VK_V, SCAN_V, KEYEVENTF_KEYUP),
-            self._make_key_input(VK_CONTROL, SCAN_CONTROL, KEYEVENTF_KEYUP),
-        )
-        sent = user32.SendInput(
-            EXPECTED_INPUT_COUNT,
-            ctypes.byref(inputs),
-            ctypes.sizeof(INPUT),
-        )
         success = sent == EXPECTED_INPUT_COUNT
         send_error = None
         if not success:
@@ -327,6 +332,20 @@ class PasteEngine:
             reason=None if success else "send_input_incomplete",
         )
 
+    def _send_input(self):
+        # Ctrl+V via SendInput (more reliable than deprecated keybd_event)
+        inputs = (INPUT * EXPECTED_INPUT_COUNT)(
+            self._make_key_input(VK_CONTROL, SCAN_CONTROL),
+            self._make_key_input(VK_V, SCAN_V),
+            self._make_key_input(VK_V, SCAN_V, KEYEVENTF_KEYUP),
+            self._make_key_input(VK_CONTROL, SCAN_CONTROL, KEYEVENTF_KEYUP),
+        )
+        return user32.SendInput(
+            EXPECTED_INPUT_COUNT,
+            ctypes.byref(inputs),
+            ctypes.sizeof(INPUT),
+        )
+
     @staticmethod
     def _wait_for_modifier_release():
         # SendInput preserves existing key state. Wait for physical release so
@@ -338,43 +357,67 @@ class PasteEngine:
             time.sleep(MODIFIER_POLL_INTERVAL)
         return True
 
-    def _set_clipboard_text(self, content):
-        try:
-            if not _open_clipboard_retry():
-                return ClipboardWriteResult(False)
-            try:
-                win32clipboard.EmptyClipboard()
-                win32clipboard.SetClipboardText(content, win32clipboard.CF_UNICODETEXT)
-            finally:
-                win32clipboard.CloseClipboard()
-            return ClipboardWriteResult(True, *self._capture_written_sequence(
-                win32clipboard.CF_UNICODETEXT, content
-            ))
-        except Exception:
-            log.exception("Failed to set clipboard text")
-            return ClipboardWriteResult(False)
+    def _set_clipboard_text(self, content, request, monitor):
+        return self._write_clipboard(content, win32clipboard.CF_UNICODETEXT, request, monitor)
 
-    def _set_clipboard_image(self, png_bytes):
+    def _set_clipboard_image(self, png_bytes, request, monitor):
         try:
             dib_data = _stored_png_to_dib(png_bytes)
         except ValueError:
-            # Decoder errors can contain private input. Log no exception details.
             log.debug("Stored image could not be converted for paste")
             return ClipboardWriteResult(False)
-        try:
-            if not _open_clipboard_retry():
-                return ClipboardWriteResult(False)
+        return self._write_clipboard(dib_data, win32clipboard.CF_DIB, request, monitor)
+
+    def _write_clipboard(self, data, content_format, request, monitor):
+        # Serialize suppression through readback, without blocking a new selection
+        # while older image data is still being decoded.
+        with self._write_lock:
+            if self._superseded(request):
+                return ClipboardWriteResult(False, reason="superseded")
+            reason = self._clipboard_cancel_reason(request.sequence)
+            if reason:
+                return ClipboardWriteResult(False, reason=reason)
+            if monitor:
+                monitor.prepare_write()
+            armed = False
+            written = False
             try:
-                win32clipboard.EmptyClipboard()
-                win32clipboard.SetClipboardData(win32clipboard.CF_DIB, dib_data)
-            finally:
-                win32clipboard.CloseClipboard()
-            return ClipboardWriteResult(True, *self._capture_written_sequence(
-                win32clipboard.CF_DIB, dib_data
-            ))
-        except Exception:
-            log.exception("Failed to set clipboard image")
-            return ClipboardWriteResult(False)
+                if not _open_clipboard_retry():
+                    return ClipboardWriteResult(False)
+                try:
+                    with self._request_lock:
+                        if self._superseded(request):
+                            return ClipboardWriteResult(False, reason="superseded")
+                        reason = self._clipboard_cancel_reason(request.sequence)
+                        if reason:
+                            return ClipboardWriteResult(False, reason=reason)
+                        if monitor:
+                            monitor.set_ignore_next()
+                            armed = True
+                        win32clipboard.EmptyClipboard()
+                        if content_format == win32clipboard.CF_DIB:
+                            win32clipboard.SetClipboardData(content_format, data)
+                        else:
+                            win32clipboard.SetClipboardText(data, content_format)
+                        written = True
+                finally:
+                    win32clipboard.CloseClipboard()
+            except (pywintypes.error, RuntimeError, OSError, ValueError, TypeError, OverflowError, MemoryError):
+                if written:
+                    # The write already happened. Keep one-shot suppression but
+                    # do not inject Ctrl+V without a verified post-close sequence.
+                    return ClipboardWriteResult(True)
+                if armed:
+                    monitor.clear_ignore()
+                log.error("Failed to write clipboard data")
+                return ClipboardWriteResult(False)
+            sequence, foreign = self._capture_written_sequence(content_format, data)
+            if monitor:
+                if sequence:
+                    monitor.set_own_sequence(sequence)
+                elif foreign:
+                    monitor.clear_ignore()
+            return ClipboardWriteResult(True, sequence, foreign)
 
     @staticmethod
     def _capture_written_sequence(content_format, expected_content):

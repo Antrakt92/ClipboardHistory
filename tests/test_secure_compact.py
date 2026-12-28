@@ -61,6 +61,18 @@ def _companion_files(path):
 
 
 class SecureCompactTests(unittest.TestCase):
+    def test_non_file_sidecar_blocks_preview_and_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "history.db")
+            _make_db_with_free_pages(path)
+            before = Path(path).read_bytes()
+            Path(path + "-wal").mkdir()
+            for flags in ([], ["--yes"]):
+                with self.subTest(flags=flags):
+                    self.assertEqual(EXIT_ERROR, main(["--db", path, *flags]))
+            self.assertEqual(before, Path(path).read_bytes())
+            self.assertEqual([], _companion_files(path))
+
     def test_mutating_flags_cannot_be_abbreviated(self):
         for option in ("--y", "--ye", "--drop", "--drop-back"):
             with self.subTest(option=option), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -235,14 +247,14 @@ class SecureCompactTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             path = os.path.join(temp_dir, "history.db")
             _make_db_with_free_pages(path)
-            getsize = os.path.getsize
+            lstat = os.lstat
 
-            def denied(name):
+            def denied(name, *args, **kwargs):
                 if name == path + "-wal":
                     raise PermissionError("synthetic stat failure")
-                return getsize(name)
+                return lstat(name, *args, **kwargs)
 
-            with mock.patch("os.path.getsize", side_effect=denied):
+            with mock.patch("os.lstat", side_effect=denied):
                 self.assertEqual(EXIT_ERROR, main(["--db", path, "--yes"]))
             self.assertEqual([], _companion_files(path))
 
@@ -252,15 +264,15 @@ class SecureCompactTests(unittest.TestCase):
                 path = os.path.join(temp_dir, "history.db")
                 _make_db_with_free_pages(path)
                 before = Path(path).read_bytes()
-                getsize = os.path.getsize
+                lstat = os.lstat
 
-                def check_size(name, db=path, read_size=getsize):
+                def check_sidecar(name, *args, db=path, read_stat=lstat, **kwargs):
                     if name == db + "-journal" and glob.glob(db + ".compact-*.tmp"):
                         raise PermissionError("synthetic late stat failure")
-                    return read_size(name)
+                    return read_stat(name, *args, **kwargs)
 
                 if failure == "late stat":
-                    fault = mock.patch("os.path.getsize", side_effect=check_size)
+                    fault = mock.patch("os.lstat", side_effect=check_sidecar)
                 else:
                     fault = mock.patch("tools.secure_compact._replace_guarded", side_effect=PermissionError)
                 with fault:

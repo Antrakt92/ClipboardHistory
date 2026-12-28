@@ -3,6 +3,7 @@ import ctypes
 import ctypes.wintypes
 import logging
 import queue
+import sqlite3
 import threading
 import time
 import tkinter as tk
@@ -321,6 +322,7 @@ class PopupWindow(customtkinter.CTkToplevel):
         self._request_search(None, reset=True)
 
         # Reset scroll to top
+        self._wheel_delta = 0
         with contextlib.suppress(*_WIDGET_ERRORS):
             self._canvas.yview_moveto(0)
 
@@ -449,13 +451,13 @@ class PopupWindow(customtkinter.CTkToplevel):
         # Search
         self.search_entry = customtkinter.CTkEntry(
             c, placeholder_text="Search...",
+            validate="key", validatecommand=self.register(self._on_search_edit),
             font=("Segoe UI", 12), height=34,
             fg_color=SEARCH_BG, border_color=BORDER, border_width=1,
             text_color=TEXT_PRIMARY, placeholder_text_color=TEXT_DIM,
             corner_radius=8
         )
         self.search_entry.pack(fill="x", padx=14, pady=(8, 4))
-        self.search_entry.bind("<KeyRelease>", self._on_search_change)
 
         # Scrollable list — plain tk Canvas + Frame (much faster than CTkScrollableFrame)
         list_container = tk.Frame(self._border_frame, bg=BG)
@@ -488,11 +490,8 @@ class PopupWindow(customtkinter.CTkToplevel):
         self._scrollbar.pack(side="right", fill="y")
 
         # Mouse wheel scrolling
-        def _on_mousewheel(event):
-            self._canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
         # Child bindtags already include this toplevel.
-        self.bind("<MouseWheel>", _on_mousewheel)
+        self.bind("<MouseWheel>", self._on_mousewheel)
 
         self._canvas.configure(yscrollincrement=20)
 
@@ -935,6 +934,13 @@ class PopupWindow(customtkinter.CTkToplevel):
     # Search
     # ------------------------------------------------------------------
 
+    def _on_search_edit(self):
+        # Tk validates before changing the entry, including non-keyboard edits.
+        # Read the final value after the edit and CTk placeholder updates.
+        if self._visible:
+            self.after_idle(self._on_search_change)
+        return True
+
     def _on_search_change(self, event=None):
         if not self._visible:
             return
@@ -1081,6 +1087,13 @@ class PopupWindow(customtkinter.CTkToplevel):
     # Navigation
     # ------------------------------------------------------------------
 
+    def _on_mousewheel(self, event):
+        self._wheel_delta += event.delta
+        steps = int(self._wheel_delta / 120)
+        if steps:
+            self._wheel_delta -= steps * 120
+            self._canvas.yview_scroll(-steps, "units")
+
     def _get_item_normal_bg(self, index):
         if 0 <= index < len(self._item_data):
             return SURFACE_PINNED if self._item_data[index]["pinned"] else SURFACE
@@ -1162,8 +1175,14 @@ class PopupWindow(customtkinter.CTkToplevel):
             return
         # A newer copy or selection during a slow lookup must win.
         request = self.paste_engine.begin_request()
-        entry = self.db.get_entry(entry_id)
+        try:
+            entry = self.db.get_entry(entry_id)
+        except sqlite3.Error:
+            if self.on_notice:
+                self.on_notice("Could not read clipboard item")
+            return
         if not entry:
+            self._request_search(self._current_search_query, preserve_scroll=True)
             return
 
         prev_hwnd = self._prev_hwnd
@@ -1229,7 +1248,10 @@ class PopupWindow(customtkinter.CTkToplevel):
 
     def _handle_paste_completion(self, entry_id, completion):
         if completion.success:
-            self.db.touch_entry(entry_id)
+            try:
+                self.db.touch_entry(entry_id)
+            except sqlite3.Error:
+                log.warning("Paste succeeded but history order could not be updated")
         elif completion.reason != "superseded":
             log.warning(
                 "Paste attempt failed for entry %s: sent %s/%s input events (reason=%s)",
@@ -1243,13 +1265,23 @@ class PopupWindow(customtkinter.CTkToplevel):
     def _toggle_pin(self, entry_id):
         if not self._ensure_current_search():
             return
-        self.db.toggle_pin(entry_id)
+        try:
+            self.db.toggle_pin(entry_id)
+        except sqlite3.Error:
+            if self.on_notice:
+                self.on_notice("Could not change clipboard pin")
+            return
         self._request_search(self._current_search_query, preserve_scroll=True)
 
     def _delete_item(self, entry_id):
         if not self._ensure_current_search():
             return
-        self.db.delete_entry(entry_id)
+        try:
+            self.db.delete_entry(entry_id)
+        except sqlite3.Error:
+            if self.on_notice:
+                self.on_notice("Could not delete clipboard item")
+            return
         self._request_search(self._current_search_query, preserve_scroll=True)
 
     def _clear_unpinned(self):

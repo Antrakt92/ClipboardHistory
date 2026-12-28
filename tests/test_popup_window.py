@@ -1,5 +1,6 @@
 import io
 import queue
+import sqlite3
 import threading
 import unittest
 from types import SimpleNamespace
@@ -1017,6 +1018,72 @@ class PopupSearchSafetyTests(unittest.TestCase):
                 popup._request_search = mock.Mock()
                 getattr(PopupWindow, action)(popup, 1)
                 popup._request_search.assert_called_once_with("current", preserve_scroll=True)
+
+
+class InteractionTests(unittest.TestCase):
+    def setUp(self):
+        self.popup = popup = object.__new__(PopupWindow)
+        popup.db = mock.Mock()
+        popup.on_notice = mock.Mock()
+        popup._ensure_current_search = lambda: True
+        popup._request_search = mock.Mock()
+        popup.paste_engine = mock.Mock()
+        popup.close = mock.Mock()
+        popup._current_search_query = "current"
+
+    def test_partial_wheel_steps_accumulate_in_both_directions(self):
+        popup = self.popup
+        popup._canvas = mock.Mock()
+        popup._wheel_delta = 0
+        for delta in [-30, -30, -30, -60, 30, 60, 60]:
+            popup._on_mousewheel(SimpleNamespace(delta=delta))
+        self.assertEqual(popup._canvas.yview_scroll.call_args_list,
+                         [mock.call(1, "units"), mock.call(-1, "units")])
+
+    def test_non_key_edit_reads_value_after_tk_validation(self):
+        popup = self.popup
+        popup._visible = True
+        popup._last_search_text = ""
+        popup._search_pending = False
+        popup._search_after_id = None
+        popup.search_entry = mock.Mock()
+        popup.after_idle = mock.Mock()
+        popup.after = mock.Mock()
+        self.assertTrue(popup._on_search_edit())
+        popup.search_entry.get.assert_not_called()
+        popup.search_entry.get.return_value = "新しい"
+        popup.after_idle.call_args.args[0]()
+        self.assertEqual(popup._last_search_text, "新しい")
+        popup.after.assert_called_once_with(150, popup._do_search)
+
+    def test_row_errors_leave_popup_open_without_paste(self):
+        popup = self.popup
+        for action, method in [(popup._toggle_pin, "toggle_pin"),
+                               (popup._delete_item, "delete_entry"),
+                               (popup._on_item_click, "get_entry")]:
+            with self.subTest(method=method):
+                getattr(popup.db, method).side_effect = sqlite3.OperationalError("private")
+                popup.on_notice.reset_mock()
+                action(1)
+                popup.on_notice.assert_called_once()
+                self.assertNotIn("private", popup.on_notice.call_args.args[0])
+                popup.close.assert_not_called()
+                popup.paste_engine.paste.assert_not_called()
+
+    def test_missing_row_refreshes_query_without_paste(self):
+        popup = self.popup
+        popup.db.get_entry.return_value = None
+        popup._on_item_click(1)
+        popup._request_search.assert_called_once_with("current", preserve_scroll=True)
+        popup.paste_engine.paste.assert_not_called()
+
+    def test_failed_history_update_does_not_report_paste_failure(self):
+        popup = self.popup
+        popup.db.touch_entry.side_effect = sqlite3.OperationalError("private")
+        with self.assertLogs("app.popup_window", level="WARNING") as messages:
+            popup._handle_paste_completion(1, SimpleNamespace(success=True))
+        self.assertNotIn("private", str(messages.output))
+        popup.on_notice.assert_not_called()
 
 
 class PopupPerfRobustnessTests(unittest.TestCase):

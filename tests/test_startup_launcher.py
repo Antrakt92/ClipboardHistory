@@ -38,7 +38,7 @@ class StartupLauncherTests(unittest.TestCase):
             self.assertEqual(win32api.GetFileVersionInfo(launcher, field), "ClipboardHistory")
             version = win32api.GetFileVersionInfo(launcher, "\\")
             self.assertEqual(version["FileVersionMS"], 2 << 16)
-            self.assertEqual(version["FileVersionLS"], 0)
+            self.assertEqual(version["FileVersionLS"], 1 << 16)
             large, small = win32gui.ExtractIconEx(launcher, 0, 1)
             self.assertTrue(large and small)
             for handle in large + small:

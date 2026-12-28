@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.4 — 2026-12-28
+
+### Maintenance
+
+- Updated the Windows startup launcher's file and assembly versions to
+  2.0.4.0. Clipboard capture, history storage, search and paste behavior
+  are unchanged from 2.0.3.
+
 ## 2.0.3 — 2026-12-28
 
 ### History and recovery

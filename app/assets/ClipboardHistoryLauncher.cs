@@ -7,8 +7,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("ClipboardHistory")]
 [assembly: AssemblyDescription("ClipboardHistory")]
 [assembly: AssemblyProduct("ClipboardHistory")]
-[assembly: AssemblyVersion("2.0.3.0")]
-[assembly: AssemblyFileVersion("2.0.3.0")]
+[assembly: AssemblyVersion("2.0.4.0")]
+[assembly: AssemblyFileVersion("2.0.4.0")]
 
 internal static class ClipboardHistoryLauncher
 {
